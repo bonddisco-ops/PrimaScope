@@ -116,13 +116,26 @@ pub fn draw(ui: &mut Ui, rect: Rect, bands: &[Band]) {
         }
     }
     if !fill.indices.is_empty() { p.add(Shape::mesh(fill)); }
-    for (a,b,c,d,col,opacity) in edges {
-        // Restrained halo comes off the trace, not the bezel or text.
-        for (width, level) in [(5.5_f32,0.07),(2.65_f32,0.15),(1.05_f32,0.88)] {
-            let stroke=Stroke::new(width,alpha(col,opacity*level));
-            p.line_segment([a,c],stroke);
-            if a!=b || c!=d { p.line_segment([b,d],stroke); }
+    // Draw continuous paths, not hundreds of overlapping capped segments.
+    // Quantize opacity only for the edge so a weak band can still fade out.
+    let mut offset = 0;
+    while offset < edges.len() {
+        let (a,b,c,d,col,opacity)=edges[offset];
+        let bucket=(opacity*12.).round();
+        let (mut left,mut right)=(vec![a,c],vec![b,d]);
+        let mut end=offset+1;
+        while let Some(&(p1,p2,q1,q2,ink,level))=edges.get(end) {
+            if ink!=col || (level*12.).round()!=bucket
+                || (p1-*left.last().unwrap()).length_sq()>0.01
+                || (p2-*right.last().unwrap()).length_sq()>0.01 {break;}
+            left.push(q1); right.push(q2); end+=1;
         }
+        for (width,level) in [(5.5_f32,0.07),(2.65_f32,0.15),(1.05_f32,0.88)] {
+            let stroke=Stroke::new(width,alpha(col,(bucket/12.)*level));
+            p.add(Shape::line(left.clone(),stroke));
+            if left!=right {p.add(Shape::line(right.clone(),stroke));}
+        }
+        offset=end;
     }
     p.line_segment([Pos2::new(cx, graph.top()), Pos2::new(cx, graph.bottom())], Stroke::new(1.2_f32, alpha(TEXT_DIM, 0.85)));
     text(Pos2::new(graph.left(), graph.bottom() + 16.), Align2::LEFT_CENTER, "WIDER ←  |  → WIDER", 10., TEXT_DIM);
