@@ -1,4 +1,6 @@
-use crate::analyzer::{Analyzer, Density};
+use crate::analyzer::{Analyzer, Density, FftPoint, Speed};
+use crate::spectrum_capture::Capture as SpectrumCapture;
+use crate::stereo_view::CorrelationHistory;
 use crate::dsp::{beat_label, CompSettings, FreqAnalyzer};
 use crate::style::*;
 use crate::sub::{SubView, DELAY_S};
@@ -97,12 +99,62 @@ struct AnalyzerView {
     rate: f32,
     density: Density,
     bank: bool,
+    mode: ViewMode,
     next: u64,
+    pending_samples: usize,
+    pending_power: f64,
+    live: Vec<FftPoint>,
+    raw: Vec<FftPoint>,
+    corr: CorrelationHistory,
+}
+
+struct PendingSpectrum {
+    bank: bool,
+    density: Density,
+    rate: f32,
+    after_sample: u64,
+    recorded: SpectrumCapture,
+}
+
+/// Use one fixed logarithmic bucket per 1/48 octave for captured FFT spectra.
+/// Keep the highest measured bin in each occupied bucket, without inventing
+/// narrow-band data where the FFT does not have individual bins.
+fn capture_fft_points(points: &[FftPoint]) -> Vec<FftPoint> {
+    let mut out: Vec<FftPoint> = Vec::new();
+    let mut bucket = -1;
+    for p in points.iter().filter(|p| (20.0..=20_000.0).contains(&p.hz)) {
+        let at = ((p.hz/20.0).log2()*48.0).floor() as i32;
+        if at == bucket {
+            let q = out.last_mut().unwrap();
+            q.db = q.db.max(p.db);
+        } else {
+            bucket = at;
+            out.push(FftPoint { hz: (20.0 * 2.0_f32.powf((at as f32 + 0.5)/48.0)).min(20_000.0), db:p.db });
+        }
+    }
+    out
+}
+
+fn smooth_spectrum(previous: &mut Vec<FftPoint>, fresh: &[FftPoint], seconds: f32, speed: Speed) {
+    if previous.len()!=fresh.len() {
+        previous.clear();
+        previous.extend_from_slice(fresh);
+        return;
+    }
+    let rise=1.0-(-seconds/(speed.seconds()*0.65)).exp();
+    let fall=1.0-(-seconds/(speed.seconds()*1.35)).exp();
+    for (cur, p) in previous.iter_mut().zip(fresh) {
+        cur.hz = p.hz;
+        cur.db += (p.db-cur.db)*if p.db>=cur.db {rise}else{fall};
+    }
 }
 
 pub struct EditorData {
     consumer: rtrb::Consumer<Frame>,
     analysis: Option<AnalyzerView>,
+    pending_spectrum: Option<PendingSpectrum>,
+    show_spectrum_capture: bool,
+    capture_notice: Option<&'static str>,
     shared: Arc<Shared>,
     live: History,
     live_total: u64,
@@ -126,6 +178,9 @@ impl EditorData {
         Self {
             consumer,
             analysis: None,
+            pending_spectrum: None,
+            show_spectrum_capture: true,
+            capture_notice: None,
             shared,
             live: History::default(),
             live_total: 0,
@@ -171,30 +226,71 @@ impl EditorData {
         self.live_total += n as u64;
     }
 
-    fn update_analyzer(&mut self, bank: bool, density: Density) -> &Analyzer {
+    fn advance_analyzer(&mut self, mode: ViewMode, bank: bool, density: Density, speed: Speed) {
         let rate = self.live_rate.max(1000.0);
         let history = self.live.slice();
-        let first = self.live_total - history.len() as u64;
-        // Bound the initial catch-up: it can't block the editor while processing
-        // all 16 bars. Subsequent frames consume each new sample exactly once.
-        let warmup = (rate * 0.8) as u64;
-        let oldest = first.max(self.live_total.saturating_sub(warmup));
-        if self.analysis.as_ref().is_none_or(|a| (a.rate - rate).abs() > 0.5
-            || a.bank != bank || a.density != density || a.next < oldest || a.next > self.live_total)
-        {
-            let mut dsp = Analyzer::new(rate);
-            if bank { dsp.set_density(density); }
-            self.analysis = Some(AnalyzerView { dsp, rate, density, bank, next: oldest });
+        let first = self.live_total-history.len() as u64;
+        let oldest = first.max(self.live_total.saturating_sub((rate*0.8) as u64));
+        if self.analysis.as_ref().is_none_or(|a| (a.rate-rate).abs()>0.5 || a.bank!=bank
+            || a.density!=density || a.mode!=mode || a.next<oldest || a.next>self.live_total) {
+            let mut dsp=Analyzer::new(rate);
+            if bank {dsp.set_density(density);}
+            self.analysis=Some(AnalyzerView {dsp,rate,density,bank,mode,next:oldest,
+                pending_samples:0,pending_power:0.,live:Vec::new(),raw:Vec::new(),corr:CorrelationHistory::default()});
         }
-        let analysis = self.analysis.as_mut().unwrap();
-        let start = (analysis.next - first) as usize;
-        let mut input = [[0.0_f32; 2]; 512];
-        for chunk in history[start..].chunks(input.len()) {
-            for (pair, f) in input.iter_mut().zip(chunk) { *pair = [f.l, f.r]; }
-            analysis.dsp.feed(&input[..chunk.len()], !bank, bank);
+        let analysis=self.analysis.as_mut().unwrap();
+        let tick=if bank {(rate/20.).round().max(1.) as usize} else {analysis.dsp.fft_hop()};
+        let mut i=(analysis.next-first) as usize;
+        let mut input=[[0.0_f32;2];512];
+        while i<history.len() {
+            let n=(history.len()-i).min(input.len()).min(tick-analysis.pending_samples);
+            for (pair,f) in input.iter_mut().zip(&history[i..i+n]) {
+                *pair=[f.l,f.r];
+                if f.l.is_finite() && f.r.is_finite() {
+                    let (l,r)=(f.l as f64,f.r as f64);
+                    analysis.pending_power+=0.5*(l*l+r*r);
+                }
+            }
+            analysis.dsp.feed(&input[..n],!bank,bank);
+            analysis.pending_samples+=n;
+            i+=n;
+            if analysis.pending_samples==tick {
+                let mean_power=analysis.pending_power/tick as f64;
+                analysis.pending_samples=0;
+                analysis.pending_power=0.;
+                if mode==ViewMode::Stereo {
+                    analysis.corr.push(analysis.dsp.bands());
+                } else if bank || analysis.dsp.fft_ready() {
+                    analysis.raw.clear();
+                    if bank {
+                        analysis.raw.extend(analysis.dsp.bands().iter().map(|b|FftPoint {
+                            hz:b.hz,db:10.0*((b.left+b.right)*0.5).max(1e-14).log10(),
+                        }));
+                    } else {analysis.raw.extend_from_slice(analysis.dsp.fft());}
+                    smooth_spectrum(&mut analysis.live,&analysis.raw,tick as f32/rate,speed);
+                    if let Some(c)=self.pending_spectrum.as_mut().filter(|c|
+                        c.bank==bank && (!bank || c.density==density) && (c.rate-rate).abs()<=0.5
+                        && first+i as u64>=c.after_sample+tick as u64 && mean_power>3.1623e-8) {
+                        // Use raw analyzer statistics, never the user's display-speed filter.
+                        if bank {c.recorded.push(&analysis.raw);} else {c.recorded.push(&capture_fft_points(&analysis.raw));}
+                    }
+                }
+            }
         }
-        analysis.next = self.live_total;
-        &analysis.dsp
+        analysis.next=self.live_total;
+    }
+
+    fn finish_spectrum_capture(&mut self, params:&ScopeParams) {
+        if let Some(c)=self.pending_spectrum.take() {
+            if let Some(snapshot)=c.recorded.finish() {
+                let mut saved=params.spectrum_snapshots.write().unwrap();
+                if c.bank {saved.filter_bank=Some((c.density,snapshot));} else {saved.fft=Some(snapshot);}
+                self.show_spectrum_capture=true;
+                self.capture_notice=None;
+            } else {
+                self.capture_notice=Some("NO AUDIO CAPTURED");
+            }
+        }
     }
 
     fn toggle_freeze(&mut self, visible_samples: usize, delay: usize, bars: Option<u32>, sr: f32, bpm: f32, bpb: f32) {
@@ -290,12 +386,17 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, params: &ScopeParams, d: &mut E
                 }
             });
     });
+    if settings.view_mode != ViewMode::Spectrum {
+        d.finish_spectrum_capture(params);
+    }
     if settings.view_mode != ViewMode::Scope {
-        draw_analysis(ui, full, &mut settings, d);
+        draw_analysis(ui, full, &mut settings, d, params);
         if settings.view_mode != settings_before.view_mode
             || settings.spectrum_bank != settings_before.spectrum_bank
             || settings.spectrum_low != settings_before.spectrum_low
             || settings.band_density != settings_before.band_density
+            || settings.spectrum_speed != settings_before.spectrum_speed
+            || settings.stereo_correlation != settings_before.stereo_correlation
         {
             *params.ui.write().unwrap() = settings;
         }
@@ -935,45 +1036,89 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, params: &ScopeParams, d: &mut E
     }
 }
 
-fn draw_analysis(ui: &mut egui::Ui, full: Rect, settings: &mut UiSettings, data: &mut EditorData) {
-    let board = Rect::from_min_max(full.min + Vec2::new(28.0, 82.0), full.max - Vec2::new(28.0, 72.0));
-    let y = board.bottom() + 16.0;
-    if settings.view_mode == ViewMode::Spectrum {
-        let mut x = board.left();
-        let place = |x: &mut f32, width| {
-            let button = Rect::from_min_size(Pos2::new(*x, y), Vec2::new(width, 28.0));
-            *x += width + 8.0;
-            button
-        };
-        if pill(ui, place(&mut x, 70.0), "FFT", !settings.spectrum_bank).clicked() {
-            settings.spectrum_bank = false;
+fn draw_analysis(ui: &mut egui::Ui, full: Rect, settings: &mut UiSettings, data: &mut EditorData, params: &ScopeParams) {
+    let spectrum=settings.view_mode==ViewMode::Spectrum;
+    let board=Rect::from_min_max(full.min+Vec2::new(28.,82.),full.max-Vec2::new(28.,if spectrum {108.} else {72.}));
+    let y=board.bottom()+14.;
+    let control=|x:&mut f32,y,width| {
+        let r=Rect::from_min_size(Pos2::new(*x,y),Vec2::new(width,28.));
+        *x+=width+8.;
+        r
+    };
+    let mut x=board.left();
+    if spectrum {
+        let busy=data.pending_spectrum.is_some();
+        if pill(ui,control(&mut x,y,70.),"FFT",!settings.spectrum_bank).clicked() && !busy {
+            settings.spectrum_bank=false;
         }
-        if pill(ui, place(&mut x, 112.0), "FILTER BANK", settings.spectrum_bank).clicked() {
-            settings.spectrum_bank = true;
+        if pill(ui,control(&mut x,y,112.),"FILTER BANK",settings.spectrum_bank).clicked() && !busy {
+            settings.spectrum_bank=true;
         }
         if settings.spectrum_bank {
-            x += 8.0;
-            for (name, density) in [("1/3 OCT", Density::Third), ("1/6 OCT", Density::Sixth), ("1/12 OCT", Density::Twelfth)] {
-                if pill(ui, place(&mut x, 75.0), name, settings.band_density == density).clicked() {
-                    settings.band_density = density;
+            x+=8.;
+            for (name,density) in [("1/3 OCT",Density::Third),("1/6 OCT",Density::Sixth),
+                ("1/12 OCT",Density::Twelfth),("1/24 OCT",Density::TwentyFourth)] {
+                if pill(ui,control(&mut x,y,75.),name,settings.band_density==density).clicked() && !busy {
+                    settings.band_density=density;
                 }
             }
         }
-        if pill(ui, place(&mut x, 65.0), "LOW", settings.spectrum_low).on_hover_text("Focus on 20–200 Hz").clicked() {
-            settings.spectrum_low = !settings.spectrum_low;
+        if pill(ui,control(&mut x,y,65.),"LOW",settings.spectrum_low).on_hover_text("Focus on 20–200 Hz").clicked() {
+            settings.spectrum_low=!settings.spectrum_low;
         }
-
-        let a = data.update_analyzer(settings.spectrum_bank, settings.band_density);
-        let trace = if settings.spectrum_bank { crate::spectrum_view::Display::Bank(a.bands()) }
-            else { crate::spectrum_view::Display::Fft(a.fft()) };
-        crate::spectrum_view::draw(ui, board, trace, settings.spectrum_low);
-        label(ui, Pos2::new(board.right(), y + 14.0), Align2::RIGHT_CENTER, "DISPLAY ONLY", 11.0, TEXT_DIM);
+        x=board.left();
+        let lower=y+36.;
+        for (name,speed) in [("FAST",Speed::Fast),("MED",Speed::Medium),("SLOW",Speed::Slow)] {
+            if pill(ui,control(&mut x,lower,64.),name,settings.spectrum_speed==speed)
+                .on_hover_text("Live display speed. Does not change the captured measurements.").clicked() {
+                settings.spectrum_speed=speed;
+            }
+        }
+        x+=8.;
+        let toggle=pill(ui,control(&mut x,lower,105.),if busy {"STOP CAPTURE"} else {"CAPTURE"},busy)
+            .on_hover_text("Capture the live spectrum until you press Stop. Does not record audio.").clicked();
+        if data.pending_spectrum.as_ref().is_some_and(|c| (c.rate-data.live_rate).abs()>0.5) {
+            data.finish_spectrum_capture(params);
+        }
+        data.advance_analyzer(ViewMode::Spectrum,settings.spectrum_bank,settings.band_density,settings.spectrum_speed);
+        if toggle {
+            if busy {data.finish_spectrum_capture(params);}
+            else {
+                data.pending_spectrum=Some(PendingSpectrum {bank:settings.spectrum_bank,density:settings.band_density,
+                    rate:data.live_rate,after_sample:data.live_total,recorded:SpectrumCapture::new()});
+                data.capture_notice=None;
+            }
+        }
+        let saved=params.spectrum_snapshots.read().unwrap();
+        let matching=if settings.spectrum_bank {
+            saved.filter_bank.as_ref().filter(|(d,_)|*d==settings.band_density).map(|(_,s)|s)
+        } else {saved.fft.as_ref()};
+        if matching.is_some() && pill(ui,control(&mut x,lower,104.),"OVERLAY",data.show_spectrum_capture).clicked() {
+            data.show_spectrum_capture=!data.show_spectrum_capture;
+        }
+        let trace=&data.analysis.as_ref().unwrap().live;
+        let overlay=matching.filter(|_|data.show_spectrum_capture);
+        crate::spectrum_view::draw(ui,board,trace,settings.spectrum_bank,settings.spectrum_low,overlay);
+        let status=if let Some(c)=&data.pending_spectrum {
+            let time=data.live_total.saturating_sub(c.after_sample) as f32/c.rate.max(1.);
+            format!("CAPTURING  ·  {time:.1} s")
+        } else if let Some(msg)=data.capture_notice {msg.into()}
+        else if matching.is_some() {String::from("CAPTURE SAVED")}
+        else if settings.spectrum_bank && saved.filter_bank.is_some() {String::from("CAPTURE USES A DIFFERENT DENSITY")}
+        else {String::from("DISPLAY ONLY")};
+        label(ui,Pos2::new(board.right(),lower+14.),Align2::RIGHT_CENTER,&status,11.,TEXT_DIM);
     } else {
-        // A consistent 1/6-octave contour, independent of the spectrum settings.
-        let a = data.update_analyzer(true, Density::Sixth);
-        crate::stereo_view::draw(ui, board, a.bands());
-        label(ui, Pos2::new(board.left(), y + 14.0), Align2::LEFT_CENTER, "WIDTH BY FREQUENCY  /  MAIN INPUT", 11.0, TEXT_DIM);
-        label(ui, Pos2::new(board.right(), y + 14.0), Align2::RIGHT_CENTER, "DISPLAY ONLY", 11.0, TEXT_DIM);
+        if pill(ui,control(&mut x,y,85.),"WIDTH",!settings.stereo_correlation).clicked() {
+            settings.stereo_correlation=false;
+        }
+        if pill(ui,control(&mut x,y,130.),"CORRELATION",settings.stereo_correlation).clicked() {
+            settings.stereo_correlation=true;
+        }
+        data.advance_analyzer(ViewMode::Stereo,true,Density::Sixth,Speed::Medium);
+        let a=data.analysis.as_ref().unwrap();
+        if settings.stereo_correlation {crate::stereo_view::draw_correlation(ui,board,a.dsp.bands(),&a.corr);}
+        else {crate::stereo_view::draw(ui,board,a.dsp.bands());}
+        label(ui,Pos2::new(board.right(),y+14.),Align2::RIGHT_CENTER,"MAIN INPUT  /  DISPLAY ONLY",11.,TEXT_DIM);
     }
 }
 
@@ -1217,6 +1362,66 @@ mod interaction_tests {
         let bass = d.analysis.as_ref().unwrap().dsp.bands().iter()
             .min_by(|a,b| (a.hz-50.).abs().total_cmp(&(b.hz-50.).abs())).unwrap();
         assert!(bass.left > 0.065 && bass.cross < -0.065);
+    }
+
+
+    #[test]
+    fn live_capture_keeps_fft_and_filter_bank_separate_and_switches_correlation() {
+        let mut plug=crate::PrimaScope::default();
+        plug.params.ui.write().unwrap().view_mode=ViewMode::Spectrum;
+        let ctx=egui::Context::default();
+        let mut tick=0;
+        let mut phase=0.0_f32;
+        let mut tone=|plug:&mut crate::PrimaScope, amp:f32| {
+            for _ in 0..4_800 {
+                let sample=phase.sin()*amp;
+                phase=(phase+std::f32::consts::TAU*50.0/48_000.0) % std::f32::consts::TAU;
+                plug.producer.push(Frame{l:sample,r:-sample,beat:f64::NAN,..Frame::default()}).unwrap();
+            }
+        };
+        for _ in 0..8 {tone(&mut plug,0.2);}
+        let output=frame(&ctx,&plug,&mut tick,vec![]);
+        click(&ctx,&plug,&mut tick,text_center(&output,"CAPTURE").unwrap());
+        for n in 0..14 {
+            tone(&mut plug,if n<7 {0.05}else{0.65});
+            frame(&ctx,&plug,&mut tick,vec![]);
+        }
+        let output=frame(&ctx,&plug,&mut tick,vec![]);
+        click(&ctx,&plug,&mut tick,text_center(&output,"STOP CAPTURE").unwrap());
+        {
+            let s=plug.params.spectrum_snapshots.read().unwrap();
+            let fft=s.fft.as_ref().unwrap();
+            assert!(fft.frames>=20);
+            let p=fft.points.iter().filter(|p|(45.0..55.0).contains(&p.hz))
+                .max_by(|a,b|a.peak.total_cmp(&b.peak)).unwrap();
+            assert!(p.p90-p.p10>12.0 && p.peak> -8.0,"{p:?}");
+            assert!(s.filter_bank.is_none());
+        }
+        let output=frame(&ctx,&plug,&mut tick,vec![]);
+        assert!(text_center(&output,"CAPTURE SAVED").is_some());
+        click(&ctx,&plug,&mut tick,text_center(&output,"FILTER BANK").unwrap());
+        let output=frame(&ctx,&plug,&mut tick,vec![]);
+        click(&ctx,&plug,&mut tick,text_center(&output,"1/24 OCT").unwrap());
+        let output=frame(&ctx,&plug,&mut tick,vec![]);
+        click(&ctx,&plug,&mut tick,text_center(&output,"CAPTURE").unwrap());
+        for _ in 0..10 {
+            tone(&mut plug,0.5);
+            frame(&ctx,&plug,&mut tick,vec![]);
+        }
+        let output=frame(&ctx,&plug,&mut tick,vec![]);
+        click(&ctx,&plug,&mut tick,text_center(&output,"STOP CAPTURE").unwrap());
+        {
+            let s=plug.params.spectrum_snapshots.read().unwrap();
+            assert!(s.fft.is_some());
+            let (density,bank)=s.filter_bank.as_ref().unwrap();
+            assert_eq!(*density,Density::TwentyFourth);
+            assert!(bank.points.len()>220);
+        }
+        plug.params.ui.write().unwrap().view_mode=ViewMode::Stereo;
+        let output=frame(&ctx,&plug,&mut tick,vec![]);
+        click(&ctx,&plug,&mut tick,text_center(&output,"CORRELATION").unwrap());
+        let output=frame(&ctx,&plug,&mut tick,vec![]);
+        assert!(text_center(&output,"STEREO CORRELATION").is_some());
     }
 
 }

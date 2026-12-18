@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, RwLock};
 mod analyzer;
 mod dsp;
 mod spectrum_view;
+mod spectrum_capture;
 mod stereo_view;
 mod editor;
 mod style;
@@ -68,6 +69,10 @@ pub struct UiSettings {
     pub spectrum_low: bool,
     #[serde(default)]
     pub band_density: analyzer::Density,
+    #[serde(default)]
+    pub spectrum_speed: analyzer::Speed,
+    #[serde(default)]
+    pub stereo_correlation: bool,
     pub channel_mode: ChannelMode,
     pub show_sidechain: bool,
     #[serde(default)]
@@ -85,6 +90,8 @@ impl Default for UiSettings {
             spectrum_bank: false,
             spectrum_low: false,
             band_density: analyzer::Density::default(),
+            spectrum_speed: analyzer::Speed::default(),
+            stereo_correlation: false,
             channel_mode: ChannelMode::LR,
             show_sidechain: true,
             sub_control: false,
@@ -117,6 +124,12 @@ impl LevelLine {
     }
 }
 
+#[derive(Default, Serialize, Deserialize)]
+pub struct SpectrumSnapshots {
+    pub fft: Option<spectrum_capture::Snapshot>,
+    pub filter_bank: Option<(analyzer::Density, spectrum_capture::Snapshot)>,
+}
+
 #[derive(Params)]
 pub struct ScopeParams {
     #[persist = "editor-state"]
@@ -128,6 +141,9 @@ pub struct ScopeParams {
 
     #[persist = "ui-settings"]
     pub ui: Arc<RwLock<UiSettings>>,
+
+    #[persist = "spectrum-captures"]
+    pub spectrum_snapshots: Arc<RwLock<SpectrumSnapshots>>,
 
     #[id = "comp_on"]
     pub comp_on: BoolParam,
@@ -153,6 +169,7 @@ impl Default for ScopeParams {
             editor_state: EguiState::from_size(editor::WIDTH, editor::HEIGHT),
             level_lines: Arc::new(RwLock::new(Vec::new())),
             ui: Arc::new(RwLock::new(UiSettings::default())),
+            spectrum_snapshots: Arc::new(RwLock::new(SpectrumSnapshots::default())),
 
             comp_on: BoolParam::new("Comp Preview", false),
             comp_key_sc: BoolParam::new("Comp Key Sidechain", false),

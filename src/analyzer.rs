@@ -3,11 +3,20 @@ use serde::{Deserialize, Serialize};
 use std::{f64::consts::TAU, sync::Arc};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
-pub enum Density { Third, #[default] Sixth, Twelfth }
+pub enum Density { Third, #[default] Sixth, Twelfth, TwentyFourth }
+
+#[derive(Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Speed { Fast, #[default] Medium, Slow }
+
+impl Speed {
+    pub fn seconds(self) -> f32 {
+        match self { Self::Fast => 0.04, Self::Medium => 0.18, Self::Slow => 0.65 }
+    }
+}
 
 impl Density {
     fn bands_per_octave(self) -> usize {
-        match self { Self::Third => 3, Self::Sixth => 6, Self::Twelfth => 12 }
+        match self { Self::Third => 3, Self::Sixth => 6, Self::Twelfth => 12, Self::TwentyFourth => 24 }
     }
 }
 
@@ -77,29 +86,28 @@ struct Spectrum {
     plan: Arc<dyn Fft<f32>>,
     ring: Vec<Complex32>, work: Vec<Complex32>, scratch: Vec<Complex32>,
     window: Vec<f32>, gain: f32,
-    points: Vec<FftPoint>, power: Vec<f32>,
-    next: usize, filled: usize, since_transform: usize, painted: bool,
-    attack: f32, release: f32,
+    points: Vec<FftPoint>,
+    next: usize, filled: usize, since_transform: usize,
+}
+
+fn fft_len(rate: f32) -> usize {
+    ((rate * 0.27) as usize).next_power_of_two().clamp(256, 131_072)
 }
 
 impl Spectrum {
     fn new(rate: f32) -> Self {
-        let n = ((rate * 0.27) as usize).next_power_of_two().clamp(256, 131_072);
+        let n = fft_len(rate);
         let plan = FftPlanner::new().plan_fft_forward(n);
         let scratch = vec![Complex32::default(); plan.get_inplace_scratch_len()];
         let window: Vec<f32> = (0..n).map(|i| 0.5 - 0.5 * (TAU * i as f64 / n as f64).cos() as f32).collect();
         let gain = 2.0 / window.iter().sum::<f32>();
-        let hop = n as f32 / 8.0 / rate;
         let points: Vec<_> = (1..n / 2).map(|k| FftPoint { hz: k as f32 * rate / n as f32, db: -140.0 }).collect();
-        let power = vec![0.0; points.len()];
         Self { plan, ring: vec![Complex32::default(); n], work: vec![Complex32::default(); n],
-            scratch, window, gain, points, power, next: 0, filled: 0, since_transform: 0,
-            painted: false, attack: -(-hop / 0.035).exp_m1(), release: -(-hop / 0.16).exp_m1() }
+            scratch, window, gain, points, next: 0, filled: 0, since_transform: 0 }
     }
 
     fn clear(&mut self) {
-        self.next = 0; self.filled = 0; self.since_transform = 0; self.painted = false;
-        self.power.fill(0.0);
+        self.next = 0; self.filled = 0; self.since_transform = 0;
         for point in &mut self.points { point.db = -140.0; }
     }
 
@@ -125,16 +133,13 @@ impl Spectrum {
         }
         self.plan.process_with_scratch(&mut self.work, &mut self.scratch);
         let scale = self.gain * self.gain * 0.25;
-        for (j, (point, smoothed)) in self.points.iter_mut().zip(&mut self.power).enumerate() {
+        for (j, point) in self.points.iter_mut().enumerate() {
             let k = j + 1;
             // Packing L+iR into one FFT: mirror powers sum to twice the individual
             // channel powers. Averaging those powers doesn't cancel anti-phase audio.
             let p = scale * (self.work[k].norm_sqr() + self.work[n - k].norm_sqr());
-            let blend = if !self.painted { 1.0 } else if p > *smoothed { self.attack } else { self.release };
-            *smoothed += blend * (p - *smoothed);
-            point.db = 10.0 * smoothed.max(1e-14).log10();
+            point.db = 10.0 * p.max(1e-14).log10();
         }
-        self.painted = true;
     }
 }
 
@@ -193,6 +198,12 @@ impl Analyzer {
         self.bank_running = bank;
     }
 
+    pub fn fft_hop(&self) -> usize { fft_len(self.rate) / 8 }
+
+    pub fn fft_ready(&self) -> bool {
+        self.spectrum.as_ref().is_some_and(|s| s.filled == s.ring.len())
+    }
+
     pub fn fft(&self) -> &[FftPoint] { self.spectrum.as_ref().map_or(&[], |s| &s.points) }
     pub fn bands(&self) -> &[Band] { &self.bands }
 }
@@ -210,8 +221,8 @@ mod tests {
     #[test]
     fn density_increases_and_low_tone_peaks_in_the_correct_band() {
         let mut a = Analyzer::new(48_000.0);
-        let counts = [Density::Third, Density::Sixth, Density::Twelfth].map(|d| { a.set_density(d); a.bands().len() });
-        assert!(counts[0] > 25 && counts[0] < counts[1] && counts[1] < counts[2]);
+        let counts = [Density::Third, Density::Sixth, Density::Twelfth, Density::TwentyFourth].map(|d| { a.set_density(d); a.bands().len() });
+        assert!(counts[0] > 25 && counts[0] < counts[1] && counts[1] < counts[2] && counts[2] < counts[3]);
         let target = a.bands().iter().min_by(|x,y| (x.hz-50.0).abs().total_cmp(&(y.hz-50.0).abs())).unwrap().hz;
         let signal = tone(48_000.0, target, 48_000, 1.0);
         for block in signal.chunks(511) { a.feed(block, false, true); }
