@@ -1,34 +1,20 @@
 use crate::dsp::{beat_label, CompSettings, FreqAnalyzer};
 use crate::style::*;
-use crate::sub::SubView;
+use crate::sub::{SubView, DELAY_S};
+use crate::view::{bar_seconds, freeze_window, history_capacity, History, BARS, MILLIS};
 use crate::trace::{column_range, column_trace};
-use crate::{ChannelMode, Frame, ScopeParams, Shared};
+use crate::{ChannelMode, Frame, LevelLine, ScopeParams, Shared};
 use nih_plug::prelude::*;
 use nih_plug_egui::create_egui_editor;
 use nih_plug_egui::egui::{
     self, Align2, Color32, FontId, FontData, FontDefinitions, FontFamily, Pos2, Rect, Sense, Shape,
     Stroke, TextureHandle, Vec2,
 };
-use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 pub const WIDTH: u32 = 1100;
 pub const HEIGHT: u32 = 760;
-
-const MAX_CAPTURE_SECS: f32 = 30.0;
-const LIVE_SECS: f32 = 4.0;
-pub const BAR_OPTIONS: [(f64, &str); 6] = [
-    (0.25, "1/4 BAR"),
-    (0.5, "1/2 BAR"),
-    (1.0, "1 BAR"),
-    (2.0, "2 BARS"),
-    (4.0, "4 BARS"),
-    (8.0, "8 BARS"),
-];
-pub const SEC_OPTIONS: [(f32, &str); 6] =
-    [(1.0, "1 S"), (2.0, "2 S"), (5.0, "5 S"), (10.0, "10 S"), (20.0, "20 S"), (30.0, "30 S")];
-const LIVE_WINDOWS: [f32; 8] = [10.0, 20.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2000.0];
 
 const LEVEL_COLOR: Color32 = Color32::from_rgb(235, 235, 245);
 const COMP_COLOR: Color32 = Color32::from_rgb(255, 255, 255);
@@ -82,18 +68,15 @@ fn from_db(db: f32) -> f32 {
     10f32.powf(db / 20.0)
 }
 
-enum RecState {
-    Idle,
-    /// Waiting for the next bar line before recording `len` samples.
-    Armed { len: usize, prev_beat: f64 },
-    Recording { len: usize },
-}
-
-pub struct Capture {
+struct Capture {
     frames: Vec<Frame>,
     sr: f32,
     tempo: f32,
     bpb: f32,
+    start: f64,
+    samples: usize,
+    base: f64,
+    bars: Option<u32>,
 }
 
 #[derive(Default)]
@@ -107,27 +90,20 @@ struct CompCache {
 pub struct EditorData {
     consumer: rtrb::Consumer<Frame>,
     shared: Arc<Shared>,
-    live: VecDeque<Frame>,
+    live: History,
     live_total: u64,
     live_rate: f32,
     sub: SubView,
-    rec: RecState,
-    rec_buf: Vec<Frame>,
     capture: Option<Capture>,
-    frozen: bool,
-    view_start: f64,
-    view_len: f64,
+    scroll_steps: f32,
     /// Ruler endpoints as source indices (frozen) or offsets from the newest sample (live).
     ruler: Option<(f64, f64)>,
     ruler_dragging: bool,
     ruler_on: bool,
-    line_mode: bool,
-    drag_line: Option<usize>,
     show_adv: bool,
     comp: CompCache,
     analyzer: Option<FreqAnalyzer>,
     freq_cache: Option<((i64, u8, bool), Option<f32>)>,
-    msg: Option<(String, f64)>,
     metal: Option<TextureHandle>,
     logo: Option<TextureHandle>,
 }
@@ -137,118 +113,66 @@ impl EditorData {
         Self {
             consumer,
             shared,
-            live: VecDeque::new(),
+            live: History::default(),
             live_total: 0,
             live_rate: 0.0,
             sub: SubView::default(),
-            rec: RecState::Idle,
-            rec_buf: Vec::new(),
             capture: None,
-            frozen: false,
-            view_start: 0.0,
-            view_len: 0.0,
+            scroll_steps: 0.0,
             ruler: None,
             ruler_dragging: false,
             ruler_on: false,
-            line_mode: false,
-            drag_line: None,
             show_adv: false,
             comp: CompCache::default(),
             analyzer: None,
             freq_cache: None,
-            msg: None,
             metal: None,
             logo: None,
         }
     }
 
-    fn say(&mut self, now: f64, s: impl Into<String>) {
-        self.msg = Some((s.into(), now + 4.0));
-    }
-
-    /// Drain the audio ring buffer, feed the live view and the recorder.
     fn pull(&mut self) {
         let sr = self.shared.sample_rate.load(Ordering::Relaxed).max(1.0);
-        let bpb = self.shared.beats_per_bar.load(Ordering::Relaxed).max(0.25) as f64;
+        let bpm = self.shared.tempo.load(Ordering::Relaxed);
+        let bpb = self.shared.beats_per_bar.load(Ordering::Relaxed);
         if (self.live_rate - sr).abs() > 0.5 {
             self.live.clear();
             self.live_total = 0;
             self.live_rate = sr;
             self.sub.clear_live();
         }
-        let cap = (sr * LIVE_SECS) as usize;
+        let cap = history_capacity(sr, bpm, bpb);
         let n = self.consumer.slots();
+        // Discard from the front before appending, so storage doesn't repeatedly
+        // reorganize all of a long window when the input wraps.
+        self.live.drop_front((self.live.len() + n).saturating_sub(cap));
         if n == 0 {
             return;
         }
         let Ok(chunk) = self.consumer.read_chunk(n) else { return };
         let (a, b) = chunk.as_slices();
-        let mut finished = false;
-        for f in a.iter().chain(b.iter()) {
-            self.live.push_back(*f);
-            match &mut self.rec {
-                RecState::Idle => {}
-                RecState::Armed { len, prev_beat } => {
-                    let beat = f.beat;
-                    if beat.is_finite() {
-                        let cur_bar = (beat / bpb + 1e-9).floor();
-                        let at_line = if prev_beat.is_finite() {
-                            cur_bar != (*prev_beat / bpb + 1e-9).floor()
-                        } else {
-                            (beat / bpb).fract() < 1e-6
-                        };
-                        *prev_beat = beat;
-                        if at_line {
-                            let len = *len;
-                            self.rec_buf.clear();
-                            self.rec_buf.reserve(len);
-                            self.rec_buf.push(*f);
-                            self.rec = RecState::Recording { len };
-                        }
-                    } else {
-                        *prev_beat = f64::NAN;
-                    }
-                }
-                RecState::Recording { len } => {
-                    if self.rec_buf.len() < *len {
-                        self.rec_buf.push(*f);
-                    }
-                    if self.rec_buf.len() >= *len {
-                        finished = true;
-                    }
-                }
-            }
+        for f in a.iter().chain(b.iter()).skip(n.saturating_sub(cap)) {
+            self.live.push(*f);
         }
         chunk.commit_all();
         self.live_total += n as u64;
-        while self.live.len() > cap {
-            self.live.pop_front();
-        }
-        if finished {
-            self.finish_recording();
-        }
     }
 
-    fn finish_recording(&mut self) {
-        self.rec = RecState::Idle;
-        if self.rec_buf.is_empty() {
-            return;
+    fn toggle_freeze(&mut self, visible_samples: usize, delay: usize, bars: Option<u32>, sr: f32, bpm: f32, bpb: f32) {
+        if self.capture.take().is_none() {
+            if self.live.len() <= delay { return; }
+            let (r, start, base) = freeze_window(self.live.len(), visible_samples, delay, (sr * DELAY_S).round() as usize);
+            self.capture = Some(Capture {
+                frames: self.live.slice()[r].to_vec(), sr, tempo: bpm, bpb, start,
+                samples: visible_samples, base, bars,
+            });
         }
-        let frames = std::mem::take(&mut self.rec_buf);
-        self.view_start = 0.0;
-        self.view_len = frames.len() as f64;
         self.sub.clear_frozen();
-        self.capture = Some(Capture {
-            frames,
-            sr: self.shared.sample_rate.load(Ordering::Relaxed),
-            tempo: self.shared.tempo.load(Ordering::Relaxed),
-            bpb: self.shared.beats_per_bar.load(Ordering::Relaxed),
-        });
-        self.frozen = true;
         self.ruler = None;
         self.comp.key = None;
         self.freq_cache = None;
     }
+
 }
 
 pub fn create(
@@ -292,7 +216,6 @@ pub fn create(
 }
 
 fn draw(ui: &mut egui::Ui, setter: &ParamSetter, params: &ScopeParams, d: &mut EditorData) {
-    let now = ui.input(|i| i.time);
     d.pull();
 
     let full = ui.max_rect();
@@ -373,32 +296,26 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, params: &ScopeParams, d: &mut E
     screen(ui, screen_rect);
 
     // ---------------------------------------------------------------- data source
-    let sr_live = d.shared.sample_rate.load(Ordering::Relaxed).max(1.0);
-    if d.frozen && d.capture.is_none() {
-        d.frozen = false;
-    }
-    let (src, sr, frozen, display_delay): (&[Frame], f32, bool, usize) = match (&d.capture, d.frozen) {
-        (Some(c), true) => {
-            let sr = c.sr.max(1.0);
-            let src = if settings.sub_control { d.sub.frozen(&c.frames, sr) } else { &c.frames };
-            (src, sr, true, 0)
-        }
-        _ => {
-            let raw = d.live.make_contiguous();
-            let (src, delay) = if settings.sub_control { d.sub.live(raw, d.live_total, sr_live) } else { (&raw[..], 0) };
-            (src, sr_live, false, delay)
-        }
-    };
+    let sr_live = d.live_rate;
+    let bpm = d.shared.tempo.load(Ordering::Relaxed);
+    let beats = d.shared.beats_per_bar.load(Ordering::Relaxed).max(0.25);
+    let selected_bars = BARS[settings.view_bar_idx.min(BARS.len() - 1)];
+    let seconds = bar_seconds(selected_bars, bpm, beats);
+    let bars_live = seconds.map(|_| selected_bars);
+    let window_seconds = seconds.unwrap_or(settings.live_window_ms * 0.001).clamp(0.005, 3600.0);
+    let samples_live = (window_seconds * sr_live).round().max(1.0) as usize;
+    let frozen = d.capture.is_some();
+    let (src, sr, display_delay, v0, vlen, base, window_bars): (&[Frame], f32, usize, f64, f64, f64, Option<u32>) =
+        if let Some(c) = &d.capture {
+            let src = if settings.sub_control { d.sub.frozen(&c.frames, c.sr) } else { &c.frames };
+            (src, c.sr, 0, c.start, c.samples as f64, c.base, c.bars)
+        } else {
+            let raw = d.live.slice();
+            let (src, delay) = if settings.sub_control { d.sub.live(raw, d.live_total, sr_live) } else { (raw, 0) };
+            (src, sr_live, delay, src.len() as f64 - samples_live as f64, samples_live as f64,
+                (src.len() + delay) as f64, bars_live)
+        };
     let n = src.len();
-    let (v0, vlen) = if frozen {
-        let vlen = d.view_len.clamp(32.0_f64.min(n as f64), n as f64);
-        let v0 = d.view_start.clamp(0.0, (n as f64 - vlen).max(0.0));
-        (v0, vlen)
-    } else {
-        let win = (settings.live_window_ms as f64 * 0.001 * sr as f64).min(n as f64);
-        (n as f64 - win, win)
-    };
-    let base = if frozen { 0.0 } else { (n + display_delay) as f64 };
 
     let inner = screen_rect.shrink2(Vec2::new(54.0, 12.0));
     let inner = Rect::from_min_max(Pos2::new(screen_rect.left() + 54.0, inner.top()), Pos2::new(screen_rect.right() - 20.0, inner.bottom() - 26.0));
@@ -417,7 +334,6 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, params: &ScopeParams, d: &mut E
     let vz = settings.vzoom.clamp(0.25, 64.0);
     let half = |r: &Rect| (r.height() / 2.0 - 19.0).max(1.0);
     let y_of = |r: &Rect, a: f32| r.center().y - (a * vz).clamp(-1.0, 1.0) * half(r);
-    let amp_of = |r: &Rect, y: f32| ((r.center().y - y) / half(r) / vz).abs();
 
     // ---------------------------------------------------------------- compressor preview
     let comp_on = params.comp_on.value();
@@ -431,12 +347,9 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, params: &ScopeParams, d: &mut E
         makeup_db: params.makeup.value(),
     };
     if comp_on && n > 0 {
-        let (start, end) = if frozen {
-            (0, n)
-        } else {
-            let pre = (sr * 0.5) as usize;
-            ((v0 as usize).saturating_sub(pre), n)
-        };
+        let pre = (sr * 0.5) as usize;
+        let start = (v0 as usize).saturating_sub(pre);
+        let end = ((v0 + vlen).ceil() as usize).min(n);
         let key = (cs, key_sc, start, end, frozen);
         if frozen && d.comp.key == Some(key) {
             // cached
@@ -487,8 +400,9 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, params: &ScopeParams, d: &mut E
     if n > 0 && cols > 0 {
         let mut prev: Option<f64> = None;
         for c in 0..cols {
-            let i = (v0 + c as f64 * spp).floor() as usize;
-            let beat = src.get(i).map(|f| f.beat).unwrap_or(f64::NAN);
+            let index = v0 + c as f64 * spp;
+            let i = index.floor() as usize;
+            let beat = if index >= 0.0 { src.get(i).map(|f| f.beat).unwrap_or(f64::NAN) } else { f64::NAN };
             if beat.is_finite() {
                 have_beats = true;
                 if let Some(p) = prev {
@@ -507,15 +421,15 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, params: &ScopeParams, d: &mut E
         }
     }
     if !have_beats {
-        let total_ms = if n > 0 { vlen / sr as f64 * 1000.0 } else { settings.live_window_ms as f64 };
-        let steps = [0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0];
-        let step = *steps.iter().find(|s| (**s / total_ms) * w as f64 >= 80.0).unwrap_or(&5000.0);
-        let t0 = if n > 0 { (v0 - base) / sr as f64 * 1000.0 } else { -total_ms - display_delay as f64 / sr as f64 * 1000.0 };
+        let total_ms = vlen / sr as f64 * 1000.0;
+        let steps = [0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0, 20000.0, 30000.0, 60000.0, 120000.0, 300000.0, 600000.0];
+        let step = *steps.iter().find(|s| (**s / total_ms) * w as f64 >= 80.0).unwrap_or(&600000.0);
+        let t0 = (v0 - base) / sr as f64 * 1000.0;
         let t1 = t0 + total_ms;
         let mut t = (t0 / step).ceil() * step;
         while t <= t1 {
             let i = t / 1000.0 * sr as f64 + base;
-            let gx = if n > 0 { idx_to_x(i) } else { inner.left() + ((t - t0) / total_ms) as f32 * w };
+            let gx = idx_to_x(i);
             grid.push((gx, false, format!("{} ms", trim_num(t))));
             t += step;
         }
@@ -523,7 +437,50 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, params: &ScopeParams, d: &mut E
 
     // ---------------------------------------------------------------- draw lanes
     let painter = ui.painter().with_clip_rect(screen_rect.shrink(2.0));
-    let level_lines: Vec<f32> = params.level_lines.read().unwrap().clone();
+    let resp = ui.interact(screen_rect, ui.id().with("scope"), Sense::click_and_drag());
+    let lane_at = |p: Pos2| lane_rects.iter().position(|r| r.shrink2(Vec2::new(0.0, 18.0)).contains(p));
+    let hover = resp.hover_pos().filter(|p| lane_at(*p).is_some());
+    let read_level = |p: Pos2| -> Option<(usize, f32)> {
+        let li = lane_at(p)?;
+        let idx = x_to_idx(p.x);
+        if n == 0 || idx < 0.0 || idx > n as f64 { return None; }
+        let idx = idx.min(((n - 1) as f64).min(v0 + vlen - 1.0));
+        if idx < 0.0 { return None; }
+        let sample = |i| val(&src[i], lanes[li], false);
+        let v = if spp < 2.0 {
+            let i = idx.floor() as usize;
+            let a = sample(i);
+            a + (sample((i + 1).min(n - 1)) - a) * idx.fract() as f32
+        } else {
+            let c = (((p.x - inner.left()) / w) * cols as f32) as usize;
+            let (a,b) = col_range(c.min(cols - 1));
+            let mut low = f32::INFINITY;
+            let mut high = f32::NEG_INFINITY;
+            for i in a..b {
+                let s = sample(i);
+                low = low.min(s);
+                high = high.max(s);
+            }
+            if a == b { sample(idx.round() as usize) }
+            else if p.y < lane_rects[li].center().y { high } else { low }
+        };
+        v.is_finite().then_some((li, v))
+    };
+    if resp.clicked_by(egui::PointerButton::Primary) {
+        if let Some(p) = resp.interact_pointer_pos().filter(|p| lane_at(*p).is_some()) {
+            let mut pins = params.level_lines.write().unwrap();
+            if !pins.is_empty() {
+                pins.clear();
+            } else if let Some((_, value)) = read_level(p).filter(|(_, a)| a.abs() > 1e-7) {
+                let db = (to_db(value) * 10.0).round() / 10.0;
+                pins.push(LevelLine::Pinned { db, negative: value.is_sign_negative() });
+            }
+        }
+    }
+    let level_lines = params.level_lines.read().unwrap().clone();
+    if hover.is_some() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+    }
     for (li, (&kind, lr)) in lanes.iter().zip(lane_rects.iter()).enumerate() {
         // Separate the readout strip from the trace, which is clipped to its own lane.
         let plot_rect = lr.shrink2(Vec2::new(0.0, 18.0));
@@ -618,15 +575,18 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, params: &ScopeParams, d: &mut E
             }
         }
 
-        // level lines
-        for (k, db) in level_lines.iter().enumerate() {
-            let a = from_db(*db);
-            let active = d.drag_line == Some(k);
-            for s in [1.0, -1.0] {
+        // Pinned level keeps its value and polarity when display gain changes.
+        for line in &level_lines {
+            let db = line.db();
+            let a = from_db(db);
+            if !db.is_finite() || a * vz > 1.0 { continue; }
+            for s in line.sides() {
                 let y = y_of(lr, a * s);
-                plot_painter.line_segment([Pos2::new(lr.left(), y), Pos2::new(lr.right(), y)], Stroke::new(if active { 2.0 } else { 1.3_f32 }, LEVEL_COLOR));
+                plot_painter.line_segment([Pos2::new(lr.left(), y), Pos2::new(lr.right(), y)],
+                    Stroke::new(1.15_f32, alpha(LEVEL_COLOR, 0.82)));
             }
-            value_pill(ui, Pos2::new(lr.right() - 40.0, y_of(lr, a) - 10.0), &format!("{:.1} dB", db), LEVEL_COLOR);
+            value_pill(ui, Pos2::new(lr.right() - 50.0, (y_of(lr, a * line.sides()[0]) - 10.0).max(plot_rect.top() + 9.0)),
+                &format!("{db:.1} dBFS"), LEVEL_COLOR);
         }
 
         let peak_text = |x: f32| if x > 1e-7 { format!("{:.1} dBFS", to_db(x)) } else { "−∞ dBFS".into() };
@@ -645,9 +605,10 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, params: &ScopeParams, d: &mut E
     }
 
     // time / bar labels
+    let grid_bpm = d.capture.as_ref().map_or(bpm, |c| c.tempo);
     let mut last_right = f32::MIN;
     for (gx, is_bar, txt) in &grid {
-        if have_beats && !is_bar && spp * 80.0 > (60.0 / d.shared.tempo.load(Ordering::Relaxed).max(1.0) * sr) as f64 {
+        if have_beats && !is_bar && spp * 80.0 > (60.0 / grid_bpm.max(1.0) * sr) as f64 {
             continue;
         }
         let color = if *is_bar { PINK } else { TEXT_DIM };
@@ -666,105 +627,60 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, params: &ScopeParams, d: &mut E
         label(ui, screen_rect.center(), Align2::CENTER_CENTER, "PLAY AUDIO TO VIEW SIGNAL", 12.0, TEXT_DIM);
     }
 
-    // ---------------------------------------------------------------- interaction
-    let resp = ui.interact(screen_rect, ui.id().with("scope"), Sense::click_and_drag());
-    let hover = resp.hover_pos().filter(|p| inner.expand2(Vec2::new(0.0, 8.0)).contains(*p));
-    let lane_at = |p: Pos2| lane_rects.iter().position(|r| r.expand2(Vec2::new(0.0, 6.0)).contains(p));
-    let line_near = |p: Pos2| -> Option<usize> {
-        let li = lane_at(p)?;
-        let lr = &lane_rects[li];
-        level_lines.iter().position(|db| {
-            let a = from_db(*db);
-            (p.y - y_of(lr, a)).abs() < 5.0 || (p.y - y_of(lr, -a)).abs() < 5.0
-        })
-    };
-
-    if let Some(p) = hover {
-        if line_near(p).is_some() || d.drag_line.is_some() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
-        } else if d.line_mode || d.ruler_on {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
-        }
-    }
-
-    // scroll: zoom
+    // Discrete zoom steps for a wheel; accumulate fractional touchpad motions.
     if resp.hovered() {
-        let (scroll, ctrl) = ui.input(|i| (i.smooth_scroll_delta.y, i.modifiers.command || i.modifiers.shift));
-        if scroll.abs() > 0.1 {
-            if ctrl {
-                settings.vzoom = (settings.vzoom * (scroll * 0.004).exp()).clamp(0.25, 64.0);
-            } else if frozen {
-                let f = (-scroll as f64 * 0.004).exp();
-                let new_len = (vlen * f).clamp(32.0_f64.min(n as f64), n as f64);
-                let anchor = hover.map(|p| x_to_idx(p.x)).unwrap_or(v0 + vlen / 2.0);
-                d.view_start = (anchor - (anchor - v0) * new_len / vlen).clamp(0.0, (n as f64 - new_len).max(0.0));
-                d.view_len = new_len;
-            } else {
-                let f = (-scroll * 0.004).exp();
-                settings.live_window_ms = (settings.live_window_ms * f).clamp(5.0, LIVE_SECS * 1000.0);
+        let (wheel, amplitude) = ui.input(|i| {
+            let mut wheel = 0.0;
+            let mut amplitude = 0.0;
+            for event in &i.events {
+                if let egui::Event::MouseWheel { unit, delta, modifiers } = event {
+                    let steps = match unit {
+                        egui::MouseWheelUnit::Point => delta.y / 40.0,
+                        egui::MouseWheelUnit::Line => delta.y,
+                        egui::MouseWheelUnit::Page => delta.y.signum(),
+                    };
+                    if modifiers.shift || modifiers.command { amplitude += steps; } else { wheel += steps; }
+                }
+            }
+            (wheel, amplitude)
+        });
+        if amplitude != 0.0 {
+            settings.vzoom = (settings.vzoom * (amplitude * 0.16).exp()).clamp(0.25, 64.0);
+        }
+        if !frozen && wheel != 0.0 {
+            if wheel.signum() != d.scroll_steps.signum() { d.scroll_steps = 0.0; }
+            d.scroll_steps += wheel.clamp(-4.0, 4.0);
+            let steps = d.scroll_steps.trunc() as isize;
+            d.scroll_steps -= steps as f32;
+            if steps != 0 {
+                let update = |idx: usize, max: usize| (idx as isize - steps).clamp(0, max as isize) as usize;
+                if bars_live.is_some() {
+                    settings.view_bar_idx = update(settings.view_bar_idx.min(BARS.len() - 1), BARS.len() - 1);
+                } else {
+                    let current = MILLIS.iter().enumerate().min_by(|(_, a), (_, b)|
+                        (*a - settings.live_window_ms).abs().total_cmp(&(*b - settings.live_window_ms).abs())).map_or(7, |(i, _)| i);
+                    settings.live_window_ms = MILLIS[update(current, MILLIS.len() - 1)];
+                }
             }
         }
+    } else {
+        d.scroll_steps = 0.0;
     }
 
-    if resp.drag_started() {
-        if let Some(p) = resp.interact_pointer_pos() {
-            if let Some(k) = line_near(p) {
-                d.drag_line = Some(k);
-            } else if d.ruler_on {
-                let i = x_to_idx(p.x) - base;
-                d.ruler = Some((i, i));
-                d.ruler_dragging = true;
-            }
+    if resp.drag_started_by(egui::PointerButton::Primary) && d.ruler_on {
+        if let Some(p) = resp.interact_pointer_pos().filter(|p| lane_at(*p).is_some()) {
+            let i = x_to_idx(p.x) - base;
+            d.ruler = Some((i, i));
+            d.ruler_dragging = true;
         }
     }
-    if resp.dragged() {
-        if let Some(p) = resp.interact_pointer_pos() {
-            if let Some(k) = d.drag_line {
-                if let Some(li) = lane_at(p).or(Some(0)) {
-                    let a = amp_of(&lane_rects[li], p.y);
-                    let db = to_db(a).clamp(-60.0, 6.0);
-                    if let Some(v) = params.level_lines.write().unwrap().get_mut(k) {
-                        *v = (db * 10.0).round() / 10.0;
-                    }
-                }
-            } else if d.ruler_dragging {
-                if let Some((a, _)) = d.ruler {
-                    d.ruler = Some((a, x_to_idx(p.x.clamp(inner.left(), inner.right())) - base));
-                }
-            } else if frozen {
-                let dx = resp.drag_delta().x as f64;
-                d.view_start = (d.view_start - dx / w as f64 * vlen).clamp(0.0, (n as f64 - vlen).max(0.0));
-            }
+    if resp.dragged_by(egui::PointerButton::Primary) && d.ruler_dragging {
+        if let (Some(p), Some((a, _))) = (resp.interact_pointer_pos(), d.ruler) {
+            d.ruler = Some((a, x_to_idx(p.x.clamp(inner.left(), inner.right())) - base));
         }
     }
-    if resp.drag_stopped() {
-        d.drag_line = None;
-        d.ruler_dragging = false;
-    }
-    if resp.clicked() {
-        if let Some(p) = resp.interact_pointer_pos() {
-            if d.line_mode {
-                if let Some(li) = lane_at(p) {
-                    let db = to_db(amp_of(&lane_rects[li], p.y)).clamp(-60.0, 6.0);
-                    params.level_lines.write().unwrap().push((db * 10.0).round() / 10.0);
-                    d.line_mode = false;
-                }
-            }
-        }
-    }
-    if resp.secondary_clicked() {
-        if let Some(p) = resp.interact_pointer_pos() {
-            if let Some(k) = line_near(p) {
-                params.level_lines.write().unwrap().remove(k);
-            } else {
-                d.ruler = None;
-            }
-        }
-    }
-    if resp.double_clicked() && frozen && !d.ruler_on && !d.line_mode {
-        d.view_start = 0.0;
-        d.view_len = n as f64;
-    }
+    if resp.drag_stopped() { d.ruler_dragging = false; }
+    if resp.secondary_clicked() { d.ruler = None; }
 
     // ---------------------------------------------------------------- ruler overlay
     if let Some((ra, rb)) = d.ruler {
@@ -814,22 +730,26 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, params: &ScopeParams, d: &mut E
     }
 
     // ---------------------------------------------------------------- hover info
-    if let (Some(p), true) = (hover, d.drag_line.is_none() && !d.ruler_dragging && n > 0) {
-        if let Some(li) = lane_at(p) {
+    if let (Some(p), true) = (hover, !d.ruler_dragging && n > 0) {
+        if let Some((li, level)) = read_level(p) {
             let kind = lanes[li];
             let lr = &lane_rects[li];
             painter.line_segment([Pos2::new(p.x, inner.top()), Pos2::new(p.x, inner.bottom())], Stroke::new(1.0_f32, alpha(Color32::WHITE, 0.25)));
-            painter.line_segment([Pos2::new(inner.left(), p.y), Pos2::new(inner.right(), p.y)], Stroke::new(1.0_f32, alpha(Color32::WHITE, 0.12)));
+            let level_y = y_of(lr, level);
+            let level_text = if level.abs() > 1e-7 { format!("{:.1} dBFS", to_db(level)) } else { "−∞ dBFS".into() };
+            if level_lines.is_empty() {
+                painter.with_clip_rect(lr.shrink2(Vec2::new(0.0, 18.0))).line_segment(
+                    [Pos2::new(lr.left(), level_y), Pos2::new(lr.right(), level_y)], Stroke::new(1.0_f32, alpha(PINK, 0.65)));
+                value_pill(ui, Pos2::new(lr.right() - 50.0, (level_y - 10.0).max(lr.top() + 27.0)), &level_text, PINK);
+            }
             let idx = x_to_idx(p.x).clamp(0.0, (n - 1) as f64);
             let i = idx.round() as usize;
             let span = (spp * 0.5).ceil().max(0.0) as usize;
             let (a, b) = (i.saturating_sub(span), (i + span + 1).min(n));
-            let pk = (a..b).fold(0.0f32, |m, j| m.max(val(&src[j], kind, false).abs()));
             let t_ms = (idx - base) / sr as f64 * 1000.0;
             let mut lines = vec![
                 (format!("{}  ·  {} ms", kind.name(), fmt_ms(t_ms)), TEXT),
-                (format!("LEVEL  {:.1} dB", to_db(pk)), PINK),
-                (format!("CURSOR {:.1} dB", to_db(amp_of(lr, p.y))), TEXT_DIM),
+                (format!("LEVEL  {level_text}"), PINK),
             ];
             let beat = src[i].beat;
             if beat.is_finite() {
@@ -885,118 +805,34 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, params: &ScopeParams, d: &mut E
         r
     };
 
-    let rec_txt = match &d.rec {
-        RecState::Idle => "REC".to_string(),
-        RecState::Armed { .. } => "ARMED…".to_string(),
-        RecState::Recording { len } => format!("REC {:.0}%", d.rec_buf.len() as f32 / *len as f32 * 100.0),
-    };
-    let rec_active = !matches!(d.rec, RecState::Idle);
-    if pill(ui, place(&mut x, 96.0), &rec_txt, rec_active).clicked() {
-        match d.rec {
-            RecState::Idle => {
-                let max_len = (MAX_CAPTURE_SECS * sr_live) as usize;
-                if settings.rec_bars {
-                    let tempo = d.shared.tempo.load(Ordering::Relaxed);
-                    let bpb_live = d.shared.beats_per_bar.load(Ordering::Relaxed);
-                    if tempo <= 0.0 {
-                        d.say(now, "Host gives no tempo — use SEC mode");
-                    } else {
-                        let bars = BAR_OPTIONS[settings.rec_bars_idx.min(5)].0;
-                        let secs = bars * bpb_live as f64 * 60.0 / tempo as f64;
-                        let mut len = (secs * sr_live as f64) as usize;
-                        if len > max_len {
-                            len = max_len;
-                            d.say(now, format!("{} = {:.1} s at {:.0} BPM, capped to 30 s", BAR_OPTIONS[settings.rec_bars_idx.min(5)].1, secs, tempo));
-                        } else if !d.shared.playing.load(Ordering::Relaxed) {
-                            d.say(now, "Armed: recording starts on the next bar after you press Play");
-                        }
-                        d.rec = RecState::Armed { len, prev_beat: f64::NAN };
-                    }
-                } else {
-                    let secs = SEC_OPTIONS[settings.rec_secs_idx.min(5)].0;
-                    let len = ((secs * sr_live) as usize).min(max_len);
-                    d.rec_buf.clear();
-                    d.rec_buf.reserve(len);
-                    d.rec = RecState::Recording { len };
-                }
-            }
-            RecState::Armed { .. } => d.rec = RecState::Idle,
-            RecState::Recording { .. } => d.finish_recording(),
-        }
+    if pill(ui, place(&mut x, 96.0), "FREEZE", frozen)
+        .on_hover_text("Freeze the visible waveform; click again to return to live input").clicked()
+    {
+        d.toggle_freeze(vlen as usize, display_delay, window_bars, sr_live, bpm, beats);
     }
-    if pill(ui, place(&mut x, 70.0), if settings.rec_bars { "BARS" } else { "SEC" }, false).clicked() {
-        settings.rec_bars = !settings.rec_bars;
-    }
-    if pill(ui, place(&mut x, 28.0), "‹", false).clicked() {
-        if settings.rec_bars {
-            settings.rec_bars_idx = settings.rec_bars_idx.saturating_sub(1);
-        } else {
-            settings.rec_secs_idx = settings.rec_secs_idx.saturating_sub(1);
-        }
-    }
-    let len_txt = if settings.rec_bars { BAR_OPTIONS[settings.rec_bars_idx.min(5)].1 } else { SEC_OPTIONS[settings.rec_secs_idx.min(5)].1 };
-    let lr_ = place(&mut x, 78.0);
-    panel(ui, lr_, 5.0);
-    label(ui, lr_.center(), Align2::CENTER_CENTER, len_txt, 12.0, TEXT);
-    if pill(ui, place(&mut x, 28.0), "›", false).clicked() {
-        if settings.rec_bars {
-            settings.rec_bars_idx = (settings.rec_bars_idx + 1).min(5);
-        } else {
-            settings.rec_secs_idx = (settings.rec_secs_idx + 1).min(5);
-        }
-    }
-    x += 10.0;
-    if pill(ui, place(&mut x, 70.0), "LIVE", !d.frozen).clicked() {
-        d.frozen = false;
-        d.ruler = None;
-    }
-    if d.capture.is_some() && pill(ui, place(&mut x, 84.0), "CAPTURE", d.frozen).clicked() {
-        d.frozen = true;
-        d.ruler = None;
-    }
-    x += 10.0;
     if pill(ui, place(&mut x, 80.0), "RULER", d.ruler_on).clicked() {
         d.ruler_on = !d.ruler_on;
-        d.line_mode = false;
-        if !d.ruler_on {
-            d.ruler = None;
-        }
+        if !d.ruler_on { d.ruler = None; }
     }
-    if pill(ui, place(&mut x, 80.0), "LINE +", d.line_mode).clicked() {
-        d.line_mode = !d.line_mode;
-        d.ruler_on = false;
-    }
-    if pill(ui, place(&mut x, 70.0), "CLEAR", false).clicked() {
-        params.level_lines.write().unwrap().clear();
-        d.ruler = None;
-    }
-    let mut live_txt = if frozen {
-        format!("{} / {}", fmt_ms(vlen / sr as f64 * 1000.0), fmt_ms(n as f64 / sr as f64 * 1000.0))
-    } else {
-        format!("WINDOW {} ms", fmt_ms(settings.live_window_ms as f64))
+    let mut window_txt = match window_bars {
+        Some(1) => "1 BAR".to_string(),
+        Some(bars) => format!("{bars} BARS"),
+        None => format!("{} ms", fmt_ms(vlen / sr as f64 * 1000.0)),
     };
+    if frozen { window_txt = format!("FROZEN  ·  {window_txt}"); }
     if display_delay > 0 {
-        live_txt.push_str(&format!("  ·  {} ms DISPLAY DELAY", fmt_ms(display_delay as f64 / sr as f64 * 1000.0)));
+        window_txt.push_str(&format!("  ·  {} ms DISPLAY DELAY", fmt_ms(display_delay as f64 / sr as f64 * 1000.0)));
     }
-    label(ui, Pos2::new(screen_rect.right(), row_y + h / 2.0), Align2::RIGHT_CENTER, &live_txt, 11.0, TEXT_DIM);
-    let _ = LIVE_WINDOWS;
-
-    let hint = if d.line_mode {
-        Some("Click on the waveform to place a level line".to_string())
-    } else if d.ruler_on {
-        Some("Drag to measure · right-click clears".to_string())
-    } else {
-        None
-    };
-    let msg = d.msg.as_ref().filter(|(_, t)| *t > now).map(|(s, _)| s.clone()).or(hint);
+    label(ui, Pos2::new(screen_rect.right(), row_y + h / 2.0), Align2::RIGHT_CENTER, &window_txt, 11.0, TEXT_DIM);
     let footer_y = full.bottom() - 28.0 - adv_h - 14.0;
-    let default_hint = if frozen {
-        "Scroll: time zoom  ·  Shift + scroll: amplitude  ·  Drag: pan"
+    let hint = if d.ruler_on {
+        "Drag: measure  ·  Right-click: clear ruler"
+    } else if frozen {
+        "Click: pin / release level  ·  Shift + scroll: amplitude"
     } else {
-        "Scroll: time zoom  ·  Shift + scroll: amplitude"
+        "Scroll: window  ·  Shift + scroll: amplitude  ·  Click: pin / release level"
     };
-    label(ui, Pos2::new(screen_rect.left() + 4.0, footer_y), Align2::LEFT_CENTER,
-        msg.as_deref().unwrap_or(default_hint), 11.0, if msg.is_some() { PINK } else { TEXT_DIM });
+    label(ui, Pos2::new(screen_rect.left() + 4.0, footer_y), Align2::LEFT_CENTER, hint, 11.0, TEXT_DIM);
 
     // Compressor controls are optional; their height goes back to the scope when closed.
     let tog = Rect::from_min_size(Pos2::new(screen_rect.right() - 220.0, footer_y - 12.0), Vec2::new(220.0, 24.0));
@@ -1041,9 +877,7 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, params: &ScopeParams, d: &mut E
         || settings.sub_control != settings_before.sub_control
         || settings.live_window_ms != settings_before.live_window_ms
         || settings.vzoom != settings_before.vzoom
-        || settings.rec_bars != settings_before.rec_bars
-        || settings.rec_bars_idx != settings_before.rec_bars_idx
-        || settings.rec_secs_idx != settings_before.rec_secs_idx
+        || settings.view_bar_idx != settings_before.view_bar_idx
     {
         if settings.channel_mode != settings_before.channel_mode {
             d.ruler = None;
@@ -1095,4 +929,113 @@ fn note_name(f: f32) -> String {
     let idx = (m as i32).rem_euclid(12) as usize;
     let oct = (m as i32) / 12 - 1;
     format!("{}{} {:+}c", NAMES[idx], oct, cents)
+}
+
+#[cfg(test)]
+mod interaction_tests {
+    use super::*;
+    use egui::{Event, Modifiers, MouseWheelUnit, PointerButton};
+
+    struct TestHost;
+    impl GuiContext for TestHost {
+        fn plugin_api(&self) -> PluginApi { PluginApi::Clap }
+        fn request_resize(&self) -> bool { false }
+        unsafe fn raw_begin_set_parameter(&self, _: ParamPtr) {}
+        unsafe fn raw_set_parameter_normalized(&self, _: ParamPtr, _: f32) {}
+        unsafe fn raw_end_set_parameter(&self, _: ParamPtr) {}
+        fn get_state(&self) -> PluginState { unreachable!() }
+        fn set_state(&self, _: PluginState) {}
+    }
+
+    fn frame(ctx: &egui::Context, plug: &crate::PrimaScope, tick: &mut usize, events: Vec<Event>) {
+        *tick += 1;
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(WIDTH as f32, HEIGHT as f32))),
+            time: Some(*tick as f64 / 60.0),
+            events,
+            ..Default::default()
+        };
+        let mut editor = plug.editor_data.lock().unwrap();
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                draw(ui, &ParamSetter::new(&TestHost), &plug.params, &mut editor);
+            });
+        });
+    }
+
+    fn click(ctx: &egui::Context, plug: &crate::PrimaScope, tick: &mut usize, pos: Pos2) {
+        for pressed in [true, false] {
+            frame(ctx, plug, tick, vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
+            ]);
+        }
+    }
+
+    fn scroll(ctx: &egui::Context, plug: &crate::PrimaScope, tick: &mut usize, mods: Modifiers) {
+        frame(ctx, plug, tick, vec![
+            Event::PointerMoved(Pos2::new(900.0, 180.0)),
+            Event::MouseWheel { unit: MouseWheelUnit::Line, delta: Vec2::new(0.0, -1.0), modifiers: mods },
+        ]);
+    }
+
+    fn fill(plug: &mut crate::PrimaScope, n: usize, l: f32, r: f32) {
+        for _ in 0..n {
+            plug.producer.push(Frame { l, r, beat: f64::NAN, ..Frame::default() }).unwrap();
+        }
+    }
+
+    #[test]
+    fn wheel_selects_bar_presets_and_freeze_preserves_the_visible_frame() {
+        let mut plug = crate::PrimaScope::default();
+        plug.shared.sample_rate.store(8000., Ordering::Relaxed);
+        plug.shared.tempo.store(120., Ordering::Relaxed);
+        fill(&mut plug, 50_000, 0.5, -0.25);
+        let ctx = egui::Context::default();
+        let mut tick = 0;
+        frame(&ctx, &plug, &mut tick, vec![]);
+        for expected in [1, 2, 3, 4, 4] {
+            scroll(&ctx, &plug, &mut tick, Modifiers::NONE);
+            assert_eq!(plug.params.ui.read().unwrap().view_bar_idx, expected);
+        }
+        let freeze = Pos2::new(76.0, 682.0);
+        click(&ctx, &plug, &mut tick, freeze);
+        {
+            let d = plug.editor_data.lock().unwrap();
+            let shot = d.capture.as_ref().unwrap();
+            assert_eq!(shot.bars, Some(16));
+            assert_eq!(shot.samples, 256_000);
+            assert_eq!(shot.start, -206_000.0);
+            assert_eq!(shot.frames.last().unwrap().l, 0.5);
+        }
+        fill(&mut plug, 3_000, 0.8, 0.8);
+        scroll(&ctx, &plug, &mut tick, Modifiers::SHIFT);
+        assert!(plug.params.ui.read().unwrap().vzoom < 1.0);
+        {
+            let d = plug.editor_data.lock().unwrap();
+            assert_eq!(d.capture.as_ref().unwrap().frames.last().unwrap().l, 0.5);
+            assert_eq!(d.live.slice().last().unwrap().l, 0.8);
+        }
+        click(&ctx, &plug, &mut tick, freeze);
+        assert!(plug.editor_data.lock().unwrap().capture.is_none());
+    }
+
+    #[test]
+    fn without_tempo_wheel_changes_milliseconds_and_left_click_toggles_level() {
+        let mut plug = crate::PrimaScope::default();
+        fill(&mut plug, 48_000, 0.5, -0.25);
+        let ctx = egui::Context::default();
+        let mut tick = 0;
+        frame(&ctx, &plug, &mut tick, vec![]);
+        scroll(&ctx, &plug, &mut tick, Modifiers::NONE);
+        assert_eq!(plug.params.ui.read().unwrap().live_window_ms, 2000.);
+        let peak = Pos2::new(900.0, 155.0);
+        click(&ctx, &plug, &mut tick, peak);
+        assert!(matches!(plug.params.level_lines.read().unwrap().as_slice(),
+            [LevelLine::Pinned { db, negative: false }] if (*db + 6.0).abs() < 0.01));
+        click(&ctx, &plug, &mut tick, Pos2::new(950.0, 520.0));
+        assert!(plug.params.level_lines.read().unwrap().is_empty());
+        click(&ctx, &plug, &mut tick, Pos2::new(569.0, 31.0));
+        assert!(plug.params.ui.read().unwrap().sub_control);
+    }
 }

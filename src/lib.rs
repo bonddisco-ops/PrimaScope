@@ -9,6 +9,7 @@ mod editor;
 mod style;
 mod trace;
 mod sub;
+mod view;
 
 const RING_CAPACITY: usize = 1 << 19;
 
@@ -48,11 +49,8 @@ pub struct UiSettings {
     pub sub_control: bool,
     pub live_window_ms: f32,
     pub vzoom: f32,
-    pub rec_bars: bool,
-    pub rec_bars_idx: usize,
-    pub rec_secs_idx: usize,
-    pub sync: bool,
-    pub sync_idx: usize,
+    #[serde(default)]
+    pub view_bar_idx: usize,
 }
 
 impl Default for UiSettings {
@@ -63,11 +61,29 @@ impl Default for UiSettings {
             sub_control: false,
             live_window_ms: 1000.0,
             vzoom: 1.0,
-            rec_bars: true,
-            rec_bars_idx: 2,
-            rec_secs_idx: 1,
-            sync: false,
-            sync_idx: 2,
+            view_bar_idx: 0,
+        }
+    }
+}
+
+/// Older projects saved levels as plain dB values with mirrored lines.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum LevelLine {
+    Pinned { db: f32, negative: bool },
+    Legacy(f32),
+}
+
+impl LevelLine {
+    pub fn db(self) -> f32 {
+        match self { Self::Pinned { db, .. } | Self::Legacy(db) => db }
+    }
+
+    pub fn sides(self) -> &'static [f32] {
+        match self {
+            Self::Pinned { negative: false, .. } => &[1.0],
+            Self::Pinned { negative: true, .. } => &[-1.0],
+            Self::Legacy(_) => &[1.0, -1.0],
         }
     }
 }
@@ -79,7 +95,7 @@ pub struct ScopeParams {
 
     /// Level lines in dBFS; they stay until the user removes them and are saved with the project.
     #[persist = "level-lines"]
-    pub level_lines: Arc<RwLock<Vec<f32>>>,
+    pub level_lines: Arc<RwLock<Vec<LevelLine>>>,
 
     #[persist = "ui-settings"]
     pub ui: Arc<RwLock<UiSettings>>,
