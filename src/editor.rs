@@ -5,7 +5,7 @@ use crate::view::{bar_seconds, freeze_window, history_capacity, History, BARS, M
 use crate::trace::{column_range, column_trace};
 use crate::{ChannelMode, Frame, LevelLine, ScopeParams, Shared};
 use nih_plug::prelude::*;
-use nih_plug_egui::create_egui_editor;
+use nih_plug_egui::{create_egui_editor, resizable_window::ResizableWindow};
 use nih_plug_egui::egui::{
     self, Align2, Color32, FontId, FontData, FontDefinitions, FontFamily, Pos2, Rect, Sense, Shape,
     Stroke, TextureHandle, Vec2,
@@ -64,6 +64,10 @@ fn to_db(a: f32) -> f32 {
     20.0 * a.abs().max(1e-9).log10()
 }
 
+fn format_level(amplitude: f32) -> String {
+    if amplitude.abs() <= 1e-9 { "−∞ dBFS".into() } else { format!("{:.1} dBFS", to_db(amplitude)) }
+}
+
 fn from_db(db: f32) -> f32 {
     10f32.powf(db / 20.0)
 }
@@ -97,9 +101,8 @@ pub struct EditorData {
     capture: Option<Capture>,
     scroll_steps: f32,
     /// Ruler endpoints as source indices (frozen) or offsets from the newest sample (live).
-    ruler: Option<(f64, f64)>,
+    ruler: Option<(f64, f64, Kind)>,
     ruler_dragging: bool,
-    ruler_on: bool,
     show_adv: bool,
     comp: CompCache,
     analyzer: Option<FreqAnalyzer>,
@@ -121,7 +124,6 @@ impl EditorData {
             scroll_steps: 0.0,
             ruler: None,
             ruler_dragging: false,
-            ruler_on: false,
             show_adv: false,
             comp: CompCache::default(),
             analyzer: None,
@@ -180,6 +182,7 @@ pub fn create(
     data: Arc<Mutex<EditorData>>,
 ) -> Option<Box<dyn Editor>> {
     let build_data = data.clone();
+    let resize_state = params.editor_state.clone();
     create_egui_editor(
         params.editor_state.clone(),
         (),
@@ -207,9 +210,9 @@ pub fn create(
                 guard.metal = Some(metal_texture(ctx));
                 guard.logo = logo_texture(ctx);
             }
-            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
-                draw(ui, setter, &params, &mut guard);
-            });
+            ResizableWindow::new("primascope-window")
+                .min_size(egui::vec2(950.0, 560.0))
+                .show(ctx, &resize_state, |ui| draw(ui, setter, &params, &mut guard));
             ctx.request_repaint();
         },
     )
@@ -440,40 +443,19 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, params: &ScopeParams, d: &mut E
     let resp = ui.interact(screen_rect, ui.id().with("scope"), Sense::click_and_drag());
     let lane_at = |p: Pos2| lane_rects.iter().position(|r| r.shrink2(Vec2::new(0.0, 18.0)).contains(p));
     let hover = resp.hover_pos().filter(|p| lane_at(*p).is_some());
-    let read_level = |p: Pos2| -> Option<(usize, f32)> {
-        let li = lane_at(p)?;
-        let idx = x_to_idx(p.x);
-        if n == 0 || idx < 0.0 || idx > n as f64 { return None; }
-        let idx = idx.min(((n - 1) as f64).min(v0 + vlen - 1.0));
-        if idx < 0.0 { return None; }
-        let sample = |i| val(&src[i], lanes[li], false);
-        let v = if spp < 2.0 {
-            let i = idx.floor() as usize;
-            let a = sample(i);
-            a + (sample((i + 1).min(n - 1)) - a) * idx.fract() as f32
-        } else {
-            let c = (((p.x - inner.left()) / w) * cols as f32) as usize;
-            let (a,b) = col_range(c.min(cols - 1));
-            let mut low = f32::INFINITY;
-            let mut high = f32::NEG_INFINITY;
-            for i in a..b {
-                let s = sample(i);
-                low = low.min(s);
-                high = high.max(s);
-            }
-            if a == b { sample(idx.round() as usize) }
-            else if p.y < lane_rects[li].center().y { high } else { low }
-        };
-        v.is_finite().then_some((li, v))
+    // The guide follows the pointer's vertical position, not the signal at its X coordinate.
+    let cursor_amplitude = |p: Pos2, li: usize| {
+        let lr = &lane_rects[li];
+        (lr.center().y - p.y) / half(lr) / vz
     };
     if resp.clicked_by(egui::PointerButton::Primary) {
-        if let Some(p) = resp.interact_pointer_pos().filter(|p| lane_at(*p).is_some()) {
+        if let Some((p, li)) = resp.interact_pointer_pos().and_then(|p| lane_at(p).map(|li| (p, li))) {
             let mut pins = params.level_lines.write().unwrap();
             if !pins.is_empty() {
                 pins.clear();
-            } else if let Some((_, value)) = read_level(p).filter(|(_, a)| a.abs() > 1e-7) {
-                let db = (to_db(value) * 10.0).round() / 10.0;
-                pins.push(LevelLine::Pinned { db, negative: value.is_sign_negative() });
+            } else {
+                let amplitude = cursor_amplitude(p, li);
+                pins.push(LevelLine::Pinned { db: to_db(amplitude), negative: amplitude.is_sign_negative() });
             }
         }
     }
@@ -578,15 +560,21 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, params: &ScopeParams, d: &mut E
         // Pinned level keeps its value and polarity when display gain changes.
         for line in &level_lines {
             let db = line.db();
-            let a = from_db(db);
-            if !db.is_finite() || a * vz > 1.0 { continue; }
-            for s in line.sides() {
-                let y = y_of(lr, a * s);
+            if !db.is_finite() { continue; }
+            let a = if db <= -180.0 { 0.0 } else { from_db(db) };
+            let level_text = format_level(a);
+            let guide_y = |sign| lr.center().y - a * sign * vz * half(lr);
+            for sign in line.sides() {
+                let y = guide_y(*sign);
+                if y < plot_rect.top() - 0.1 || y > plot_rect.bottom() + 0.1 { continue; }
                 plot_painter.line_segment([Pos2::new(lr.left(), y), Pos2::new(lr.right(), y)],
                     Stroke::new(1.15_f32, alpha(LEVEL_COLOR, 0.82)));
             }
-            value_pill(ui, Pos2::new(lr.right() - 50.0, (y_of(lr, a * line.sides()[0]) - 10.0).max(plot_rect.top() + 9.0)),
-                &format!("{db:.1} dBFS"), LEVEL_COLOR);
+            let y = guide_y(line.sides()[0]);
+            if y >= plot_rect.top() - 0.1 && y <= plot_rect.bottom() + 0.1 {
+                value_pill(ui, Pos2::new(lr.right() - 50.0, (y - 10.0).max(plot_rect.top() + 9.0)),
+                    &level_text, LEVEL_COLOR);
+            }
         }
 
         let peak_text = |x: f32| if x > 1e-7 { format!("{:.1} dBFS", to_db(x)) } else { "−∞ dBFS".into() };
@@ -667,23 +655,28 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, params: &ScopeParams, d: &mut E
         d.scroll_steps = 0.0;
     }
 
-    if resp.drag_started_by(egui::PointerButton::Primary) && d.ruler_on {
-        if let Some(p) = resp.interact_pointer_pos().filter(|p| lane_at(*p).is_some()) {
-            let i = x_to_idx(p.x) - base;
-            d.ruler = Some((i, i));
-            d.ruler_dragging = true;
+    let right = egui::PointerButton::Secondary;
+    if resp.drag_started_by(right) {
+        // Use the press origin, not the position after the drag threshold.
+        if let Some(origin) = ui.input(|i| i.pointer.press_origin()) {
+            if let Some(li) = lane_at(origin) {
+                let i = x_to_idx(origin.x) - base;
+                d.ruler = Some((i, i, lanes[li]));
+                d.ruler_dragging = true;
+            }
         }
     }
-    if resp.dragged_by(egui::PointerButton::Primary) && d.ruler_dragging {
-        if let (Some(p), Some((a, _))) = (resp.interact_pointer_pos(), d.ruler) {
-            d.ruler = Some((a, x_to_idx(p.x.clamp(inner.left(), inner.right())) - base));
+    let end_drag = resp.drag_stopped_by(right);
+    if d.ruler_dragging && (resp.dragged_by(right) || end_drag) {
+        if let (Some(p), Some((a, _, kind))) = (resp.interact_pointer_pos(), d.ruler) {
+            d.ruler = Some((a, x_to_idx(p.x.clamp(inner.left(), inner.right())) - base, kind));
         }
     }
-    if resp.drag_stopped() { d.ruler_dragging = false; }
+    if end_drag { d.ruler_dragging = false; }
     if resp.secondary_clicked() { d.ruler = None; }
 
     // ---------------------------------------------------------------- ruler overlay
-    if let Some((ra, rb)) = d.ruler {
+    if let Some((ra, rb, kind)) = d.ruler {
         let (ia, ib) = (ra + base, rb + base);
         let (xa, xb) = (idx_to_x(ia), idx_to_x(ib));
         let top = inner.top();
@@ -713,8 +706,7 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, params: &ScopeParams, d: &mut E
                 txt.push_str(&format!(" = {lbl}"));
             }
         }
-        if let Some(lr) = lane_rects.first() {
-            let kind = lanes[0];
+        if n > 0 {
             let pk = |i: f64| {
                 let c = i.round() as isize;
                 let span = (spp.max(1.0) * 1.5) as isize;
@@ -724,24 +716,27 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, params: &ScopeParams, d: &mut E
             };
             let dd = to_db(pk(ib)) - to_db(pk(ia));
             txt.push_str(&format!("  ·  Δ {:+.1} dB", dd));
-            let _ = lr;
         }
         value_pill(ui, Pos2::new(((l + r) / 2.0).clamp(inner.left() + 160.0, inner.right() - 160.0), yb + 14.0), &txt, Color32::WHITE);
     }
 
-    // ---------------------------------------------------------------- hover info
-    if let (Some(p), true) = (hover, !d.ruler_dragging && n > 0) {
-        if let Some((li, level)) = read_level(p) {
-            let kind = lanes[li];
+    // The free guide works even over blank history; the detailed signal tooltip
+    // is available only where a sample actually exists.
+    if let Some(p) = hover.filter(|_| !d.ruler_dragging && level_lines.is_empty()) {
+        if let Some(li) = lane_at(p) {
             let lr = &lane_rects[li];
+            painter.with_clip_rect(lr.shrink2(Vec2::new(0.0, 18.0))).line_segment(
+                [Pos2::new(lr.left(), p.y), Pos2::new(lr.right(), p.y)], Stroke::new(1.0_f32, alpha(PINK, 0.65)));
+            value_pill(ui, Pos2::new(lr.right() - 50.0, (p.y - 10.0).max(lr.top() + 27.0)),
+                &format_level(cursor_amplitude(p, li)), PINK);
+        }
+    }
+
+    // ---------------------------------------------------------------- hover info
+    if let Some(p) = hover.filter(|_| !d.ruler_dragging && n > 0) {
+        if let Some(li) = lane_at(p).filter(|_| (0.0..=n as f64).contains(&x_to_idx(p.x))) {
+            let kind = lanes[li];
             painter.line_segment([Pos2::new(p.x, inner.top()), Pos2::new(p.x, inner.bottom())], Stroke::new(1.0_f32, alpha(Color32::WHITE, 0.25)));
-            let level_y = y_of(lr, level);
-            let level_text = if level.abs() > 1e-7 { format!("{:.1} dBFS", to_db(level)) } else { "−∞ dBFS".into() };
-            if level_lines.is_empty() {
-                painter.with_clip_rect(lr.shrink2(Vec2::new(0.0, 18.0))).line_segment(
-                    [Pos2::new(lr.left(), level_y), Pos2::new(lr.right(), level_y)], Stroke::new(1.0_f32, alpha(PINK, 0.65)));
-                value_pill(ui, Pos2::new(lr.right() - 50.0, (level_y - 10.0).max(lr.top() + 27.0)), &level_text, PINK);
-            }
             let idx = x_to_idx(p.x).clamp(0.0, (n - 1) as f64);
             let i = idx.round() as usize;
             let span = (spp * 0.5).ceil().max(0.0) as usize;
@@ -749,7 +744,7 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, params: &ScopeParams, d: &mut E
             let t_ms = (idx - base) / sr as f64 * 1000.0;
             let mut lines = vec![
                 (format!("{}  ·  {} ms", kind.name(), fmt_ms(t_ms)), TEXT),
-                (format!("LEVEL  {level_text}"), PINK),
+                (format!("CURSOR  {}", format_level(cursor_amplitude(p, li))), PINK),
             ];
             let beat = src[i].beat;
             if beat.is_finite() {
@@ -810,10 +805,6 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, params: &ScopeParams, d: &mut E
     {
         d.toggle_freeze(vlen as usize, display_delay, window_bars, sr_live, bpm, beats);
     }
-    if pill(ui, place(&mut x, 80.0), "RULER", d.ruler_on).clicked() {
-        d.ruler_on = !d.ruler_on;
-        if !d.ruler_on { d.ruler = None; }
-    }
     let mut window_txt = match window_bars {
         Some(1) => "1 BAR".to_string(),
         Some(bars) => format!("{bars} BARS"),
@@ -825,12 +816,10 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, params: &ScopeParams, d: &mut E
     }
     label(ui, Pos2::new(screen_rect.right(), row_y + h / 2.0), Align2::RIGHT_CENTER, &window_txt, 11.0, TEXT_DIM);
     let footer_y = full.bottom() - 28.0 - adv_h - 14.0;
-    let hint = if d.ruler_on {
-        "Drag: measure  ·  Right-click: clear ruler"
-    } else if frozen {
-        "Click: pin / release level  ·  Shift + scroll: amplitude"
+    let hint = if frozen {
+        "Right-drag: measure  ·  Click: pin / release level"
     } else {
-        "Scroll: window  ·  Shift + scroll: amplitude  ·  Click: pin / release level"
+        "Scroll: window  ·  Shift + scroll: amplitude  ·  Right-drag: measure  ·  Click: pin / release level"
     };
     label(ui, Pos2::new(screen_rect.left() + 4.0, footer_y), Align2::LEFT_CENTER, hint, 11.0, TEXT_DIM);
 
@@ -857,18 +846,18 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, params: &ScopeParams, d: &mut E
             setter.set_parameter(&params.comp_key_sc, !key_sc);
             setter.end_set_parameter(&params.comp_key_sc);
         }
-        let knobs: [(&str, &FloatParam); 6] = [
-            ("THRESHOLD", &params.threshold),
-            ("RATIO", &params.ratio),
-            ("ATTACK", &params.attack),
-            ("RELEASE", &params.release),
-            ("KNEE", &params.knee),
-            ("MAKEUP", &params.makeup),
+        let knobs: [(&str, &FloatParam, KnobDrag); 6] = [
+            ("THRESHOLD", &params.threshold, KnobDrag::Normalized),
+            ("RATIO", &params.ratio, KnobDrag::Ratio),
+            ("ATTACK", &params.attack, KnobDrag::Normalized),
+            ("RELEASE", &params.release, KnobDrag::Normalized),
+            ("KNEE", &params.knee, KnobDrag::Normalized),
+            ("MAKEUP", &params.makeup, KnobDrag::Normalized),
         ];
         let x0 = pr.left() + 263.0;
         let step = (pr.right() - 60.0 - x0) / 5.0;
-        for (k, (name, p)) in knobs.iter().enumerate() {
-            knob(ui, Pos2::new(x0 + k as f32 * step, pr.top() + 58.0), 25.0, name, p, setter);
+        for (k, (name, p, taper)) in knobs.iter().enumerate() {
+            knob(ui, Pos2::new(x0 + k as f32 * step, pr.top() + 58.0), 25.0, name, p, *taper, setter);
         }
     }
 
@@ -1031,11 +1020,48 @@ mod interaction_tests {
         assert_eq!(plug.params.ui.read().unwrap().live_window_ms, 2000.);
         let peak = Pos2::new(900.0, 155.0);
         click(&ctx, &plug, &mut tick, peak);
-        assert!(matches!(plug.params.level_lines.read().unwrap().as_slice(),
-            [LevelLine::Pinned { db, negative: false }] if (*db + 6.0).abs() < 0.01));
+        let level = |plug: &crate::PrimaScope| match plug.params.level_lines.read().unwrap().as_slice() {
+            [LevelLine::Pinned { db, negative: false }] => *db,
+            _ => panic!("expected a positive-polarity guide"),
+        };
+        let first = level(&plug);
+        assert!((first - to_db(0.5)).abs() > 1.0, "must not snap to 0.5-amplitude signal");
         click(&ctx, &plug, &mut tick, Pos2::new(950.0, 520.0));
         assert!(plug.params.level_lines.read().unwrap().is_empty());
+        // Same height pins the same dBFS even in the blank left half of the window.
+        click(&ctx, &plug, &mut tick, Pos2::new(200.0, peak.y));
+        assert!((level(&plug) - first).abs() < 0.0001);
+        click(&ctx, &plug, &mut tick, Pos2::new(200.0, peak.y));
         click(&ctx, &plug, &mut tick, Pos2::new(569.0, 31.0));
         assert!(plug.params.ui.read().unwrap().sub_control);
     }
+
+    #[test]
+    fn right_drag_measures_from_press_point_and_short_right_click_clears() {
+        let mut plug = crate::PrimaScope::default();
+        fill(&mut plug, 48_000, 0.5, -0.25);
+        let ctx = egui::Context::default();
+        let mut tick = 0;
+        frame(&ctx, &plug, &mut tick, vec![]);
+        let origin = Pos2::new(400.0, 540.0);
+        let end = Pos2::new(740.0, 540.0);
+        let right = |pos, pressed| Event::PointerButton {
+            pos, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE,
+        };
+        frame(&ctx, &plug, &mut tick, vec![Event::PointerMoved(origin), right(origin, true)]);
+        frame(&ctx, &plug, &mut tick, vec![Event::PointerMoved(Pos2::new(570.0, 540.0))]);
+        frame(&ctx, &plug, &mut tick, vec![Event::PointerMoved(end), right(end, false)]);
+        {
+            let edit = plug.editor_data.lock().unwrap();
+            let (a, b, kind) = edit.ruler.expect("right drag must create a measurement");
+            assert!(kind == Kind::R);
+            assert!(!edit.ruler_dragging);
+            assert!(((b - a) / 48_000.0 - 340.0 / 970.0).abs() < 0.002);
+        }
+        assert!(plug.params.level_lines.read().unwrap().is_empty());
+        frame(&ctx, &plug, &mut tick, vec![right(end, true)]);
+        frame(&ctx, &plug, &mut tick, vec![right(end, false)]);
+        assert!(plug.editor_data.lock().unwrap().ruler.is_none());
+    }
+
 }

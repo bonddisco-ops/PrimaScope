@@ -164,26 +164,64 @@ fn arc_points(c: Pos2, r: f32, a0: f32, a1: f32) -> Vec<Pos2> {
 const KNOB_START: f32 = PI * 0.75;
 const KNOB_SWEEP: f32 = PI * 1.5;
 
+#[derive(Clone, Copy)]
+pub enum KnobDrag {
+    Normalized,
+    /// Ratio is most useful near 1:1. A logarithmic mouse taper puts its
+    /// first 0.1 step within about 4 pixels, without changing host automation.
+    Ratio,
+}
+
+impl KnobDrag {
+    fn position(self, param: &FloatParam) -> f32 {
+        match self {
+            Self::Normalized => param.unmodulated_normalized_value(),
+            Self::Ratio => param.unmodulated_plain_value().max(1.0).ln() / 20.0_f32.ln(),
+        }
+    }
+
+    fn value(self, position: f32, param: &FloatParam) -> f32 {
+        let normalized = match self {
+            Self::Normalized => position,
+            Self::Ratio => param.preview_normalized(20.0_f32.powf(position)),
+        };
+        param.preview_plain(normalized)
+    }
+}
+
 /// Machined rim, dark cap and fine position mark.
-pub fn knob(ui: &mut Ui, center: Pos2, radius: f32, name: &str, param: &FloatParam, setter: &ParamSetter) {
+pub fn knob(ui: &mut Ui, center: Pos2, radius: f32, name: &str, param: &FloatParam, taper: KnobDrag, setter: &ParamSetter) {
     let hit = Rect::from_center_size(center, Vec2::splat(radius * 2.4));
     let resp = ui.interact(hit, ui.id().with(("knob", name)), Sense::click_and_drag());
 
-    if resp.double_clicked() {
+    // Keep a continuous target for the gesture. Reading back the
+    // snapped automation value every frame discards small deltas near steps.
+    let drag_id = resp.id.with("continuous-drag");
+    if resp.double_clicked_by(egui::PointerButton::Primary) {
         setter.begin_set_parameter(param);
         setter.set_parameter(param, param.default_plain_value());
         setter.end_set_parameter(param);
     } else {
-        if resp.drag_started() {
+        if resp.drag_started_by(egui::PointerButton::Primary) {
             setter.begin_set_parameter(param);
+            ui.data_mut(|d| d.insert_temp(drag_id, taper.position(param)));
         }
-        if resp.dragged() {
+        if resp.dragged_by(egui::PointerButton::Primary) {
             let fine = ui.input(|i| i.modifiers.shift);
-            let delta = -ui.input(|i| i.pointer.delta().y) / if fine { 1200.0 } else { 220.0 };
-            let v = (param.unmodulated_normalized_value() + delta).clamp(0.0, 1.0);
-            setter.set_parameter_normalized(param, v);
+            let delta = -resp.drag_delta().y / if fine { 1200.0 } else { 220.0 };
+            let target = ui.data_mut(|d| {
+                let previous = d.get_temp::<f32>(drag_id).unwrap_or_else(|| taper.position(param));
+                let next = (previous + delta).clamp(0.0, 1.0);
+                d.insert_temp(drag_id, next);
+                next
+            });
+            let value = taper.value(target, param);
+            if value != param.unmodulated_plain_value() {
+                setter.set_parameter(param, value);
+            }
         }
-        if resp.drag_stopped() {
+        if resp.drag_stopped_by(egui::PointerButton::Primary) {
+            ui.data_mut(|d| d.remove::<f32>(drag_id));
             setter.end_set_parameter(param);
         }
     }
@@ -226,4 +264,63 @@ pub fn knob(ui: &mut Ui, center: Pos2, radius: f32, name: &str, param: &FloatPar
     label(ui, center + Vec2::new(0.0, ring_r + 17.0), Align2::CENTER_CENTER, name, 11.0, TEXT);
     let active = resp.hovered() || resp.dragged();
     value_pill(ui, center + Vec2::new(0.0, ring_r + 38.0), &param.to_string(), if active { Color32::WHITE } else { TEXT_DIM });
+}
+
+#[cfg(test)]
+mod knob_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct MockHost {
+        values: Mutex<Vec<f32>>,
+    }
+    impl GuiContext for MockHost {
+        fn plugin_api(&self) -> PluginApi { PluginApi::Clap }
+        fn request_resize(&self) -> bool { false }
+        unsafe fn raw_begin_set_parameter(&self, _: ParamPtr) {}
+        unsafe fn raw_set_parameter_normalized(&self, _: ParamPtr, value: f32) {
+            self.values.lock().unwrap().push(value);
+        }
+        unsafe fn raw_end_set_parameter(&self, _: ParamPtr) {}
+        fn get_state(&self) -> PluginState { unreachable!() }
+        fn set_state(&self, _: PluginState) {}
+    }
+
+    #[test]
+    fn ratio_leaves_one_to_one_after_small_mouse_movements() {
+        let ratio = FloatParam::new("Ratio", 1.0,
+            FloatRange::Skewed { min: 1.0, max: 20.0, factor: FloatRange::skew_factor(-1.5) })
+            .with_step_size(0.1);
+        assert_eq!(KnobDrag::Ratio.value(0.0, &ratio), 1.0);
+        assert!(KnobDrag::Ratio.value(4.0 / 220.0, &ratio) > 1.0);
+        let ctx = egui::Context::default();
+        let host = MockHost::default();
+        let mut tick = 0;
+        let mut frame = |events| {
+            tick += 1;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::splat(300.0))),
+                time: Some(tick as f64 / 60.0),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    knob(ui, Pos2::new(150.0, 140.0), 25.0, "RATIO", &ratio, KnobDrag::Ratio,
+                        &ParamSetter::new(&host));
+                });
+            });
+        };
+        let p = Pos2::new(150.0, 140.0);
+        frame(vec![]);
+        frame(vec![egui::Event::PointerMoved(p), egui::Event::PointerButton {
+            pos: p, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE,
+        }]);
+        // Each frame's movement is too small on its own to advance a snapped step.
+        for step in 1..=14 {
+            frame(vec![egui::Event::PointerMoved(p - Vec2::new(0.0, step as f32))]);
+        }
+        assert!(host.values.lock().unwrap().iter().any(|&n| ratio.preview_plain(n) >= 1.1));
+    }
 }

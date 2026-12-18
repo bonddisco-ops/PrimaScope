@@ -1,0 +1,1 @@
+NIH-plug egui adapter derived from robbert-vdh/nih-plug at de421011, under the ISC license included here. Only editor components used by PrimaScope are included. The local changes keep the requested editor size visible while the host negotiates the resize, handle the embedded renderer's physical pixel size, and add a bounded resize grip to the non-padded layout.
