@@ -145,7 +145,7 @@ impl EditorData {
             ruler_on: false,
             line_mode: false,
             drag_line: None,
-            show_adv: true,
+            show_adv: false,
             comp: CompCache::default(),
             analyzer: None,
             freq_cache: None,
@@ -950,13 +950,17 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, params: &ScopeParams, d: &mut E
         None
     };
     let msg = d.msg.as_ref().filter(|(_, t)| *t > now).map(|(s, _)| s.clone()).or(hint);
-    if let Some(m) = msg {
-        label(ui, Pos2::new(screen_rect.center().x, screen_rect.bottom() + 58.0), Align2::CENTER_CENTER, &m, 11.0, PINK);
-    }
+    let footer_y = full.bottom() - 28.0 - adv_h - 14.0;
+    let default_hint = if frozen {
+        "Scroll: time zoom  ·  Shift + scroll: amplitude  ·  Drag: pan"
+    } else {
+        "Scroll: time zoom  ·  Shift + scroll: amplitude"
+    };
+    label(ui, Pos2::new(screen_rect.left() + 4.0, footer_y), Align2::LEFT_CENTER,
+        msg.as_deref().unwrap_or(default_hint), 11.0, if msg.is_some() { PINK } else { TEXT_DIM });
 
-    // ---------------------------------------------------------------- advanced
-    let tog_y = full.bottom() - 28.0 - adv_h - 14.0;
-    let tog = Rect::from_center_size(Pos2::new(full.center().x, tog_y), Vec2::new(220.0, 24.0));
+    // Compressor controls are optional; their height goes back to the scope when closed.
+    let tog = Rect::from_min_size(Pos2::new(screen_rect.right() - 220.0, footer_y - 12.0), Vec2::new(220.0, 24.0));
     let caption = if d.show_adv { "COMPRESSOR PREVIEW   −" } else { "COMPRESSOR PREVIEW   +" };
     if pill(ui, tog, caption, false).clicked() {
         d.show_adv = !d.show_adv;
