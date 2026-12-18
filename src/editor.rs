@@ -315,12 +315,12 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, params: &ScopeParams, d: &mut E
         ("S", ChannelMode::Side),
     ];
     let mut x = full.right() - 40.0;
-    let sc_rect = Rect::from_min_size(Pos2::new(x - 70.0, header_y - 13.0), Vec2::new(70.0, 26.0));
+    let sc_rect = Rect::from_min_size(Pos2::new(x - 92.0, header_y - 13.0), Vec2::new(92.0, 26.0));
     let sc_resp = pill(ui, sc_rect, "SIDECHAIN", settings.show_sidechain);
     if sc_resp.clicked() {
         settings.show_sidechain = !settings.show_sidechain;
     }
-    x -= 90.0;
+    x -= 108.0;
     for (name, mode) in modes.iter().rev() {
         let w = if name.len() > 2 { 64.0 } else { 36.0 };
         let r = Rect::from_min_size(Pos2::new(x - w, header_y - 13.0), Vec2::new(w, 26.0));
@@ -540,7 +540,7 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, params: &ScopeParams, d: &mut E
                 }
             }
             if pts.len() > 1 {
-                plot_painter.add(Shape::line(pts, Stroke::new(if spp < 2.0 { 1.35 } else { 1.0 }, color)));
+                plot_painter.add(Shape::line(pts, Stroke::new(if spp < 2.0 { 1.35_f32 } else { 1.0_f32 }, color)));
             } else if let Some(p) = pts.first() {
                 plot_painter.circle_filled(*p, 1.0, color);
             }
