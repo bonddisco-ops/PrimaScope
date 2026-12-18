@@ -132,8 +132,12 @@ pub fn draw(ui:&mut Ui, board:Rect, trace:&[FftPoint], bank:bool, low:bool, snap
                 &level_section(pair[1].x,pair[1].y,plot.bottom(),ROSE));
         }
         if !body.indices.is_empty() {ink.add(Shape::mesh(body));}
-        let line:Vec<_>=points.into_iter().map(|p|(p,ROSE,0.94)).collect();
-        soft_trace(&ink,&line,3.3);
+        // The standard joined AA stroke handles dense FFT turnarounds
+        // without overlapping the gradient ribbon at adjacent thin spikes.
+        if points.len()>1 {
+            ink.add(Shape::line(points.clone(),Stroke::new(2.8_f32,alpha(ROSE,0.052))));
+            ink.add(Shape::line(points,Stroke::new(1.15_f32,alpha(ROSE,0.91))));
+        }
     }
 
     if let Some(pointer)=ui.interact(plot,ui.id().with("spectrum-hover"),Sense::hover()).hover_pos() {
