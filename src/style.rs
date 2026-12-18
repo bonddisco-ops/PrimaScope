@@ -1,31 +1,20 @@
 use nih_plug::prelude::*;
 use nih_plug_egui::egui::{
-    self, epaint::PathStroke, Align2, Color32, ColorImage, CornerRadius, FontId, Pos2, Rect,
+    self, Align2, Color32, ColorImage, CornerRadius, FontId, Pos2, Rect,
     Response, Sense, Shape, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, Vec2,
 };
 use std::f32::consts::PI;
 
-pub const PINK: Color32 = Color32::from_rgb(255, 94, 170);
-pub const PINK_DIM: Color32 = Color32::from_rgb(150, 50, 100);
-pub const CYAN: Color32 = Color32::from_rgb(70, 225, 235);
-pub const AMBER: Color32 = Color32::from_rgb(255, 196, 80);
-pub const TEXT: Color32 = Color32::from_rgb(200, 200, 206);
-pub const TEXT_DIM: Color32 = Color32::from_rgb(120, 120, 128);
-pub const SCREEN_BG: Color32 = Color32::from_rgb(13, 13, 15);
+pub const PINK: Color32 = Color32::from_rgb(230, 118, 157);
+pub const PINK_DIM: Color32 = Color32::from_rgb(158, 81, 111);
+pub const CYAN: Color32 = Color32::from_rgb(124, 200, 207);
+pub const AMBER: Color32 = Color32::from_rgb(223, 177, 112);
+pub const TEXT: Color32 = Color32::from_rgb(215, 213, 220);
+pub const TEXT_DIM: Color32 = Color32::from_rgb(151, 149, 159);
+pub const SCREEN_BG: Color32 = Color32::from_rgb(14, 14, 17);
 
 pub fn alpha(c: Color32, a: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (a.clamp(0.0, 1.0) * 255.0) as u8)
-}
-
-pub fn spaced(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() * 2);
-    for (i, ch) in s.chars().enumerate() {
-        if i > 0 {
-            out.push(' ');
-        }
-        out.push(ch);
-    }
-    out
 }
 
 pub fn metal_texture(ctx: &egui::Context) -> TextureHandle {
@@ -37,14 +26,11 @@ pub fn metal_texture(ctx: &egui::Context) -> TextureHandle {
         seed ^= seed << 5;
         (seed as f32 / u32::MAX as f32) - 0.5
     };
-    // Horizontal brushing: per-row streak value plus fine per-pixel grain.
-    let rows: Vec<f32> = (0..h).map(|_| rnd() * 7.0).collect();
+    // Fine bead-blasted grain; broad lighting is painted separately.
     let mut pixels = Vec::with_capacity(w * h);
-    for y in 0..h {
-        let mut streak = 0.0f32;
+    for _ in 0..h {
         for _x in 0..w {
-            streak = streak * 0.97 + rnd() * 1.6;
-            let v = (33.0 + rows[y] + streak + rnd() * 2.0).clamp(0.0, 255.0) as u8;
+            let v = (34.0 + rnd() * 7.0) as u8;
             pixels.push(Color32::from_rgb(v, v, v.saturating_add(2)));
         }
     }
@@ -72,78 +58,54 @@ pub fn draw_background(ui: &Ui, rect: Rect, metal: &TextureHandle) {
     let p = ui.painter();
     let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(rect.width() / 512.0, rect.height() / 512.0));
     p.image(metal.id(), rect, uv, Color32::WHITE);
-    // Vignette edges
-    for i in 0..10 {
-        let r = rect.shrink(i as f32 * 2.0);
-        p.rect_stroke(r, 0.0, Stroke::new(2.0_f32, alpha(Color32::BLACK, 0.25 - i as f32 * 0.025)), StrokeKind::Inside);
-    }
-    for c in [
-        rect.left_top() + Vec2::new(14.0, 14.0),
-        rect.right_top() + Vec2::new(-14.0, 14.0),
-        rect.left_bottom() + Vec2::new(14.0, -14.0),
-        rect.right_bottom() + Vec2::new(-14.0, -14.0),
+    let mut light = egui::Mesh::default();
+    for (pos, color) in [
+        (rect.left_top(), alpha(Color32::WHITE, 0.045)),
+        (rect.right_top(), alpha(Color32::BLACK, 0.13)),
+        (rect.right_bottom(), alpha(Color32::BLACK, 0.47)),
+        (rect.left_bottom(), alpha(Color32::BLACK, 0.25)),
     ] {
-        screw(ui, c);
+        light.colored_vertex(pos, color);
     }
-}
-
-pub fn screw(ui: &Ui, c: Pos2) {
-    let p = ui.painter();
-    p.circle_filled(c + Vec2::new(0.6, 1.0), 6.0, alpha(Color32::BLACK, 0.6));
-    p.circle_filled(c, 6.0, Color32::from_rgb(78, 78, 84));
-    p.circle_filled(c - Vec2::new(1.0, 1.0), 4.5, Color32::from_rgb(98, 98, 104));
-    p.circle_stroke(c, 6.0, Stroke::new(1.0_f32, Color32::from_rgb(40, 40, 44)));
-    let d = Vec2::new(3.2, 3.2);
-    let s = Stroke::new(1.4_f32, Color32::from_rgb(38, 38, 42));
-    p.line_segment([c - d, c + d], s);
-    p.line_segment([c + Vec2::new(-d.x, d.y), c + Vec2::new(d.x, -d.y)], s);
-}
-
-pub fn glow_rect(ui: &Ui, rect: Rect, radius: f32, color: Color32, strength: f32) {
-    let p = ui.painter();
-    for i in (1..=6).rev() {
-        let e = i as f32 * 2.0;
-        p.rect_filled(rect.expand(e), radius + e, alpha(color, strength * 0.05 * (7 - i) as f32 / 6.0));
-    }
+    light.add_triangle(0, 1, 2);
+    light.add_triangle(0, 2, 3);
+    p.add(Shape::mesh(light));
+    let header = Rect::from_min_max(rect.min, Pos2::new(rect.right(), rect.top() + 65.0));
+    p.rect_filled(header, 0.0, Color32::from_rgb(20, 20, 23));
+    p.line_segment([header.left_bottom(), header.right_bottom()], Stroke::new(1.0_f32, Color32::from_rgb(53, 51, 57)));
 }
 
 pub fn panel(ui: &Ui, rect: Rect, radius: f32) {
     let p = ui.painter();
-    p.rect_filled(rect.translate(Vec2::new(0.0, 2.0)), radius, alpha(Color32::BLACK, 0.55));
-    p.rect_filled(rect, radius, Color32::from_rgb(22, 22, 25));
-    p.rect_stroke(rect, radius, Stroke::new(1.0_f32, Color32::from_rgb(58, 58, 64)), StrokeKind::Inside);
+    p.rect_filled(rect.translate(Vec2::new(0.0, 2.0)), radius, alpha(Color32::BLACK, 0.64));
+    p.rect_filled(rect, radius, Color32::from_rgb(24, 24, 28));
+    p.rect_stroke(rect, radius, Stroke::new(1.0_f32, Color32::from_rgb(55, 53, 61)), StrokeKind::Inside);
 }
 
 pub fn screen(ui: &Ui, rect: Rect) {
-    glow_rect(ui, rect, 10.0, PINK, 0.55);
     let p = ui.painter();
-    p.rect_filled(rect.expand(4.0), 13.0, Color32::from_rgb(52, 52, 58));
-    p.rect_filled(rect, 10.0, SCREEN_BG);
-    p.rect_stroke(rect, 10.0, Stroke::new(1.2_f32, alpha(PINK, 0.55)), StrokeKind::Inside);
+    p.rect_filled(rect.expand(3.0), 11.0, Color32::from_rgb(55, 53, 60));
+    p.rect_filled(rect.expand(1.0), 9.0, Color32::from_rgb(8, 8, 10));
+    p.rect_filled(rect, 8.0, SCREEN_BG);
+    p.rect_stroke(rect, 8.0, Stroke::new(1.0_f32, Color32::from_rgb(35, 34, 40)), StrokeKind::Inside);
 }
 
-/// Pill-shaped toggle button. Returns the response; caller handles `clicked()`.
+/// Compact Outlaw-style button. Active state uses an inset accent, not a glow.
 pub fn pill(ui: &mut Ui, rect: Rect, text: &str, active: bool) -> Response {
     let resp = ui.interact(rect, ui.id().with(("pill", rect.min.x as i32, rect.min.y as i32)), Sense::click());
-    let r = rect.height() / 2.0;
-    let hovered = resp.hovered();
-    if active {
-        glow_rect(ui, rect, r, PINK, 0.9);
-    }
     let p = ui.painter();
-    p.rect_filled(rect.translate(Vec2::new(0.0, 1.5)), r, alpha(Color32::BLACK, 0.6));
-    if active {
-        p.rect_filled(rect, r, PINK);
-        p.rect_filled(
-            Rect::from_min_max(rect.min + Vec2::new(4.0, 2.0), Pos2::new(rect.max.x - 4.0, rect.center().y)),
-            r,
-            alpha(Color32::WHITE, 0.18),
-        );
-    } else {
-        p.rect_filled(rect, r, if hovered { Color32::from_rgb(40, 40, 46) } else { Color32::from_rgb(28, 28, 32) });
-        p.rect_stroke(rect, r, Stroke::new(1.0_f32, Color32::from_rgb(72, 72, 80)), StrokeKind::Inside);
-    }
-    let color = if active { Color32::from_rgb(30, 10, 22) } else if hovered { Color32::WHITE } else { TEXT };
+    let r = 5.0;
+    let hovered = resp.hovered() || resp.has_focus();
+    let fill = match (active, hovered) {
+        (true, true) => Color32::from_rgb(66, 42, 55),
+        (true, false) => Color32::from_rgb(50, 33, 43),
+        (false, true) => Color32::from_rgb(45, 44, 50),
+        (false, false) => Color32::from_rgb(26, 26, 30),
+    };
+    p.rect_filled(rect.translate(Vec2::new(0.0, 1.0)), r, alpha(Color32::BLACK, 0.65));
+    p.rect_filled(rect, r, fill);
+    p.rect_stroke(rect, r, Stroke::new(1.0_f32, if active { PINK_DIM } else { Color32::from_rgb(60, 58, 66) }), StrokeKind::Inside);
+    let color = if active { Color32::from_rgb(251, 175, 201) } else if hovered { Color32::WHITE } else { TEXT };
     p.text(rect.center(), Align2::CENTER_CENTER, text, FontId::proportional(12.0), color);
     resp
 }
@@ -157,8 +119,8 @@ pub fn value_pill(ui: &Ui, center: Pos2, text: &str, color: Color32) {
     let galley = p.layout_no_wrap(text.to_owned(), FontId::monospace(11.0), color);
     let size = galley.size() + Vec2::new(14.0, 6.0);
     let rect = Rect::from_center_size(center, size);
-    p.rect_filled(rect, size.y / 2.0, Color32::from_rgba_unmultiplied(10, 10, 12, 230));
-    p.rect_stroke(rect, size.y / 2.0, Stroke::new(1.0_f32, alpha(color, 0.6)), StrokeKind::Inside);
+    p.rect_filled(rect, 4.0, Color32::from_rgba_unmultiplied(10, 10, 12, 230));
+    p.rect_stroke(rect, 4.0, Stroke::new(1.0_f32, alpha(color, 0.24)), StrokeKind::Inside);
     p.galley(rect.min + Vec2::new(7.0, 3.0), galley, color);
 }
 
@@ -180,7 +142,7 @@ pub fn info_box(ui: &Ui, anchor: Pos2, bounds: Rect, lines: &[(String, Color32)]
     }
     let rect = Rect::from_min_size(min, Vec2::new(w, h));
     p.rect_filled(rect, CornerRadius::same(8), Color32::from_rgba_unmultiplied(12, 12, 14, 235));
-    p.rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0_f32, alpha(PINK, 0.7)), StrokeKind::Inside);
+    p.rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0_f32, Color32::from_rgb(65, 62, 71)), StrokeKind::Inside);
     let mut y = rect.top() + 5.0;
     for g in galleys {
         let gh = g.size().y;
@@ -202,7 +164,7 @@ fn arc_points(c: Pos2, r: f32, a0: f32, a1: f32) -> Vec<Pos2> {
 const KNOB_START: f32 = PI * 0.75;
 const KNOB_SWEEP: f32 = PI * 1.5;
 
-/// Large metal knob with a glowing pink value ring, bound to a FloatParam.
+/// Machined rim, dark cap and fine position mark.
 pub fn knob(ui: &mut Ui, center: Pos2, radius: f32, name: &str, param: &FloatParam, setter: &ParamSetter) {
     let hit = Rect::from_center_size(center, Vec2::splat(radius * 2.4));
     let resp = ui.interact(hit, ui.id().with(("knob", name)), Sense::click_and_drag());
@@ -217,7 +179,7 @@ pub fn knob(ui: &mut Ui, center: Pos2, radius: f32, name: &str, param: &FloatPar
         }
         if resp.dragged() {
             let fine = ui.input(|i| i.modifiers.shift);
-            let delta = -resp.drag_delta().y / if fine { 1200.0 } else { 220.0 };
+            let delta = -ui.input(|i| i.pointer.delta().y) / if fine { 1200.0 } else { 220.0 };
             let v = (param.unmodulated_normalized_value() + delta).clamp(0.0, 1.0);
             setter.set_parameter_normalized(param, v);
         }
@@ -228,44 +190,40 @@ pub fn knob(ui: &mut Ui, center: Pos2, radius: f32, name: &str, param: &FloatPar
 
     let norm = param.unmodulated_normalized_value();
     let p = ui.painter();
-    let ring_r = radius + 9.0;
-
-    // Ring track + glowing value arc.
-    p.add(Shape::line(arc_points(center, ring_r, KNOB_START, KNOB_START + KNOB_SWEEP), Stroke::new(4.0_f32, Color32::from_rgb(34, 34, 38))));
+    let ring_r = radius + 6.0;
+    p.add(Shape::line(arc_points(center, ring_r, KNOB_START, KNOB_START + KNOB_SWEEP), Stroke::new(2.0_f32, Color32::from_rgb(59, 56, 64))));
     if norm > 0.002 {
-        let pts = arc_points(center, ring_r, KNOB_START, KNOB_START + KNOB_SWEEP * norm);
-        for (w, a) in [(14.0, 0.07), (9.0_f32, 0.14), (6.0, 0.3)] {
-            p.add(Shape::line(pts.clone(), PathStroke::new(w, alpha(PINK, a))));
-        }
-        p.add(Shape::line(pts, Stroke::new(3.0_f32, PINK)));
+        p.add(Shape::line(arc_points(center, ring_r, KNOB_START, KNOB_START + KNOB_SWEEP * norm), Stroke::new(1.6_f32, PINK)));
     }
-    // Tick marks
-    for i in 0..=10 {
-        let a = KNOB_START + KNOB_SWEEP * i as f32 / 10.0;
+
+    p.circle_filled(center + Vec2::new(0.0, 3.0), radius + 1.5, alpha(Color32::BLACK, 0.72));
+    p.circle_filled(center, radius, Color32::from_rgb(34, 34, 39));
+    p.circle_stroke(center, radius, Stroke::new(1.0_f32, Color32::from_rgb(74, 72, 80)));
+    for i in 0..64 {
+        let a = i as f32 / 64.0 * PI * 2.0;
         let dir = Vec2::new(a.cos(), a.sin());
-        p.line_segment([center + dir * (ring_r + 5.0), center + dir * (ring_r + 8.0)], Stroke::new(1.0_f32, TEXT_DIM));
+        let shade = (55.0 - dir.y * 17.0) as u8;
+        p.line_segment([center + dir * (radius - 3.8), center + dir * (radius - 1.5)], Stroke::new(0.65_f32, Color32::from_gray(shade)));
     }
-
-    // Body: drop shadow, outer bevel, brushed cap.
-    p.circle_filled(center + Vec2::new(0.0, 3.0), radius + 1.0, alpha(Color32::BLACK, 0.7));
-    p.circle_filled(center, radius, Color32::from_rgb(24, 24, 27));
-    for i in 0..8 {
-        let t = i as f32 / 8.0;
-        let v = (52.0 + 30.0 * (1.0 - t)) as u8;
-        p.circle_filled(center - Vec2::new(0.0, radius * 0.08 * (1.0 - t)), radius * (0.9 - t * 0.08), Color32::from_rgb(v, v, v + 3));
+    let cap = radius - 5.5;
+    p.circle_filled(center, cap + 1.0, Color32::from_rgb(12, 12, 15));
+    let mut face = egui::Mesh::default();
+    face.colored_vertex(center, Color32::from_rgb(39, 38, 44));
+    for i in 0..=64 {
+        let a = i as f32 / 64.0 * PI * 2.0;
+        let dir = Vec2::new(a.cos(), a.sin());
+        let v = (36.0 - dir.y * 14.0 - dir.x * 5.0) as u8;
+        face.colored_vertex(center + dir * cap, Color32::from_rgb(v, v, v + 5));
+        if i > 0 {
+            face.add_triangle(0, i, i + 1);
+        }
     }
-    p.circle_filled(center, radius * 0.72, Color32::from_rgb(46, 46, 50));
-    p.circle_stroke(center, radius * 0.72, Stroke::new(1.0_f32, Color32::from_rgb(30, 30, 34)));
-    p.circle_filled(center - Vec2::new(radius * 0.18, radius * 0.25), radius * 0.28, alpha(Color32::WHITE, 0.05));
-    p.circle_stroke(center, radius, Stroke::new(1.0_f32, Color32::from_rgb(90, 90, 96)));
-
-    // Pointer
+    p.add(Shape::mesh(face));
     let a = KNOB_START + KNOB_SWEEP * norm;
     let dir = Vec2::new(a.cos(), a.sin());
-    p.line_segment([center + dir * radius * 0.3, center + dir * radius * 0.82], Stroke::new(5.0_f32, alpha(PINK, 0.25)));
-    p.line_segment([center + dir * radius * 0.3, center + dir * radius * 0.82], Stroke::new(2.5_f32, Color32::WHITE));
+    p.line_segment([center + dir * (cap - 8.0), center + dir * (cap - 2.5)], Stroke::new(1.6_f32, TEXT));
 
-    label(ui, center + Vec2::new(0.0, ring_r + 18.0), Align2::CENTER_CENTER, &spaced(name), 11.0, TEXT);
+    label(ui, center + Vec2::new(0.0, ring_r + 17.0), Align2::CENTER_CENTER, name, 11.0, TEXT);
     let active = resp.hovered() || resp.dragged();
-    value_pill(ui, center + Vec2::new(0.0, ring_r + 38.0), &param.to_string(), if active { Color32::WHITE } else { PINK });
+    value_pill(ui, center + Vec2::new(0.0, ring_r + 38.0), &param.to_string(), if active { Color32::WHITE } else { TEXT_DIM });
 }

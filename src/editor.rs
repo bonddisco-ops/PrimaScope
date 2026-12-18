@@ -1,10 +1,11 @@
 use crate::dsp::{beat_label, CompSettings, FreqAnalyzer};
 use crate::style::*;
+use crate::trace::{column_range, column_trace};
 use crate::{ChannelMode, Frame, ScopeParams, Shared};
 use nih_plug::prelude::*;
 use nih_plug_egui::create_egui_editor;
 use nih_plug_egui::egui::{
-    self, Align2, Color32, FontData, FontDefinitions, FontFamily, Mesh, Pos2, Rect, Sense, Shape,
+    self, Align2, Color32, FontId, FontData, FontDefinitions, FontFamily, Pos2, Rect, Sense, Shape,
     Stroke, TextureHandle, Vec2,
 };
 use std::collections::VecDeque;
@@ -285,26 +286,21 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, params: &ScopeParams, d: &mut E
     }
 
     // ---------------------------------------------------------------- header
-    let header_y = full.top() + 40.0;
+    let header_y = full.top() + 31.0;
     if let Some(logo) = &d.logo {
-        let h = 50.0;
+        let h = 28.0;
         let w = h * logo.size()[0] as f32 / logo.size()[1] as f32;
-        let r = Rect::from_center_size(Pos2::new(full.left() + 62.0, header_y), Vec2::new(w, h));
-        glow_rect(ui, r.shrink(10.0), 12.0, PINK, 0.5);
+        let r = Rect::from_center_size(Pos2::new(full.left() + 47.0, header_y), Vec2::new(w, h));
         ui.painter().image(
-            logo.id(),
-            r,
-            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-            Color32::WHITE,
+            logo.id(), r, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), PINK,
         );
     }
-    let title_pos = Pos2::new(full.left() + 100.0, header_y);
-    for (off, a) in [(2.0, 0.12), (1.0, 0.2)] {
-        for dxy in [Vec2::new(off, 0.0), Vec2::new(-off, 0.0), Vec2::new(0.0, off), Vec2::new(0.0, -off)] {
-            label(ui, title_pos + dxy, Align2::LEFT_CENTER, &spaced("PRIMASCOPE"), 22.0, alpha(PINK, a));
-        }
-    }
-    label(ui, title_pos, Align2::LEFT_CENTER, &spaced("PRIMASCOPE"), 22.0, PINK);
+    label(ui, Pos2::new(full.left() + 72.0, header_y), Align2::LEFT_CENTER, "PRIMASCOPE", 18.0, TEXT);
+    ui.painter().line_segment(
+        [Pos2::new(full.left() + 214.0, header_y - 10.0), Pos2::new(full.left() + 214.0, header_y + 10.0)],
+        Stroke::new(1.0_f32, Color32::from_rgb(62, 60, 69)),
+    );
+    label(ui, Pos2::new(full.left() + 228.0, header_y), Align2::LEFT_CENTER, "OSCILLOSCOPE", 10.0, TEXT_DIM);
 
     let mut settings = params.ui.read().unwrap().clone();
     let settings_before = settings.clone();
@@ -320,7 +316,7 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, params: &ScopeParams, d: &mut E
     ];
     let mut x = full.right() - 40.0;
     let sc_rect = Rect::from_min_size(Pos2::new(x - 70.0, header_y - 13.0), Vec2::new(70.0, 26.0));
-    let sc_resp = pill(ui, sc_rect, "SC", settings.show_sidechain);
+    let sc_resp = pill(ui, sc_rect, "SIDECHAIN", settings.show_sidechain);
     if sc_resp.clicked() {
         settings.show_sidechain = !settings.show_sidechain;
     }
@@ -335,7 +331,7 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, params: &ScopeParams, d: &mut E
     }
     let sc_peak = d.shared.sc_peak.load(Ordering::Relaxed);
     if settings.show_sidechain {
-        let txt = if sc_peak > 1e-6 { "SIDECHAIN" } else { "SC: NO SIGNAL" };
+        let txt = if sc_peak > 1e-6 { "SIGNAL" } else { "NO SIGNAL" };
         let col = if sc_peak > 1e-6 { CYAN } else { TEXT_DIM };
         label(ui, Pos2::new(sc_rect.center().x, sc_rect.bottom() + 10.0), Align2::CENTER_CENTER, txt, 9.0, col);
     }
@@ -343,7 +339,7 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, params: &ScopeParams, d: &mut E
     // ---------------------------------------------------------------- layout
     let adv_h = if d.show_adv { 170.0 } else { 0.0 };
     let screen_rect = Rect::from_min_max(
-        Pos2::new(full.left() + 28.0, full.top() + 84.0),
+        Pos2::new(full.left() + 28.0, full.top() + 82.0),
         Pos2::new(full.right() - 28.0, full.bottom() - 28.0 - adv_h - 34.0 - 48.0),
     );
     screen(ui, screen_rect);
@@ -368,8 +364,8 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, params: &ScopeParams, d: &mut E
     };
     let base = if frozen { 0.0 } else { n as f64 };
 
-    let inner = screen_rect.shrink2(Vec2::new(44.0, 10.0));
-    let inner = Rect::from_min_max(Pos2::new(screen_rect.left() + 44.0, inner.top()), Pos2::new(screen_rect.right() - 12.0, inner.bottom() - 16.0));
+    let inner = screen_rect.shrink2(Vec2::new(54.0, 12.0));
+    let inner = Rect::from_min_max(Pos2::new(screen_rect.left() + 54.0, inner.top()), Pos2::new(screen_rect.right() - 20.0, inner.bottom() - 26.0));
     let w = inner.width().max(1.0);
     let x_to_idx = |px: f32| v0 + ((px - inner.left()) / w) as f64 * vlen;
     let idx_to_x = |i: f64| inner.left() + ((i - v0) / vlen.max(1.0)) as f32 * w;
@@ -383,8 +379,8 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, params: &ScopeParams, d: &mut E
         })
         .collect();
     let vz = settings.vzoom.clamp(0.25, 64.0);
-    let half = |r: &Rect| r.height() / 2.0 - 2.0;
-    let y_of = |r: &Rect, a: f32| r.center().y - (a * vz).clamp(-1.05, 1.05) * half(r);
+    let half = |r: &Rect| (r.height() / 2.0 - 19.0).max(1.0);
+    let y_of = |r: &Rect, a: f32| r.center().y - (a * vz).clamp(-1.0, 1.0) * half(r);
     let amp_of = |r: &Rect, y: f32| ((r.center().y - y) / half(r) / vz).abs();
 
     // ---------------------------------------------------------------- compressor preview
@@ -439,32 +435,9 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, params: &ScopeParams, d: &mut E
     };
 
     // ---------------------------------------------------------------- columns
-    let cols = w.floor() as usize;
+    let cols = (w * ui.ctx().pixels_per_point()).round().max(1.0) as usize;
     let spp = vlen / cols.max(1) as f64;
-    let col_range = |c: usize| -> (usize, usize) {
-        let a = (v0 + c as f64 * spp).floor().max(0.0) as usize;
-        let b = ((v0 + (c + 1) as f64 * spp).floor() as usize).max(a + 1).min(n);
-        (a.min(n), b)
-    };
-    let minmax = |f: &dyn Fn(usize) -> f32| -> Vec<(f32, f32)> {
-        (0..cols)
-            .map(|c| {
-                let (a, b) = col_range(c);
-                let mut lo = f32::MAX;
-                let mut hi = f32::MIN;
-                for i in a..b {
-                    let v = f(i);
-                    lo = lo.min(v);
-                    hi = hi.max(v);
-                }
-                if lo > hi {
-                    (0.0, 0.0)
-                } else {
-                    (lo, hi)
-                }
-            })
-            .collect()
-    };
+    let col_range = |c: usize| column_range(v0, spp, c, n);
 
     // Beat/bar grid from per-sample host beat positions.
     let bpb = if frozen {
@@ -478,8 +451,8 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, params: &ScopeParams, d: &mut E
     if n > 0 && cols > 0 {
         let mut prev: Option<f64> = None;
         for c in 0..cols {
-            let (a, _) = col_range(c);
-            let beat = src.get(a).map(|f| f.beat).unwrap_or(f64::NAN);
+            let i = (v0 + c as f64 * spp).floor() as usize;
+            let beat = src.get(i).map(|f| f.beat).unwrap_or(f64::NAN);
             if beat.is_finite() {
                 have_beats = true;
                 if let Some(p) = prev {
@@ -488,7 +461,7 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, params: &ScopeParams, d: &mut E
                         let is_bar = ((bi / bpb) - (bi / bpb).round()).abs() < 1e-6;
                         let bar_no = (bi / bpb).floor() as i64 + 1;
                         let beat_no = (bi - (bar_no - 1) as f64 * bpb) as i64 + 1;
-                        grid.push((inner.left() + c as f32, is_bar, format!("{bar_no}.{beat_no}")));
+                        grid.push((idx_to_x(i as f64), is_bar, format!("{bar_no}.{beat_no}")));
                     }
                 }
                 prev = Some(beat);
@@ -497,16 +470,17 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, params: &ScopeParams, d: &mut E
             }
         }
     }
-    if !have_beats && n > 0 {
-        let total_ms = vlen / sr as f64 * 1000.0;
+    if !have_beats {
+        let total_ms = if n > 0 { vlen / sr as f64 * 1000.0 } else { settings.live_window_ms as f64 };
         let steps = [0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0];
         let step = *steps.iter().find(|s| (**s / total_ms) * w as f64 >= 80.0).unwrap_or(&5000.0);
-        let t0 = (v0 - base) / sr as f64 * 1000.0;
+        let t0 = if n > 0 { (v0 - base) / sr as f64 * 1000.0 } else { -total_ms };
         let t1 = t0 + total_ms;
         let mut t = (t0 / step).ceil() * step;
         while t <= t1 {
             let i = t / 1000.0 * sr as f64 + base;
-            grid.push((idx_to_x(i), false, format!("{} ms", trim_num(t))));
+            let gx = if n > 0 { idx_to_x(i) } else { inner.left() + ((t - t0) / total_ms) as f32 * w };
+            grid.push((gx, false, format!("{} ms", trim_num(t))));
             t += step;
         }
     }
@@ -515,71 +489,80 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, params: &ScopeParams, d: &mut E
     let painter = ui.painter().with_clip_rect(screen_rect.shrink(2.0));
     let level_lines: Vec<f32> = params.level_lines.read().unwrap().clone();
     for (li, (&kind, lr)) in lanes.iter().zip(lane_rects.iter()).enumerate() {
-        // grid
+        // Separate the readout strip from the trace, which is clipped to its own lane.
+        let plot_rect = lr.shrink2(Vec2::new(0.0, 18.0));
+        let plot_painter = painter.with_clip_rect(plot_rect);
+        painter.rect_filled(plot_rect, 0.0, Color32::from_rgb(16, 16, 20));
         for (gx, is_bar, _) in &grid {
-            let col = if *is_bar { alpha(PINK, 0.35) } else { Color32::from_rgb(34, 34, 38) };
-            painter.line_segment([Pos2::new(*gx, lr.top()), Pos2::new(*gx, lr.bottom())], Stroke::new(1.0_f32, col));
+            let col = if *is_bar { Color32::from_rgb(60, 44, 54) } else { Color32::from_rgb(32, 31, 37) };
+            plot_painter.line_segment([Pos2::new(*gx, plot_rect.top()), Pos2::new(*gx, plot_rect.bottom())], Stroke::new(1.0_f32, col));
         }
-        for db in [0.0f32, -6.0, -12.0, -18.0, -24.0, -36.0] {
+        let mut last_tick = f32::NEG_INFINITY;
+        for db in [12.0f32, 6.0, 0.0, -6.0, -12.0, -18.0, -24.0, -36.0, -48.0] {
             let a = from_db(db);
-            if a * vz > 1.02 {
+            if a * vz > 1.00001 {
                 continue;
             }
+            let y = y_of(lr, a);
+            if y - last_tick < 14.0 || lr.center().y - y < 13.0 {
+                continue;
+            }
+            last_tick = y;
             for s in [1.0, -1.0] {
                 let y = y_of(lr, a * s);
-                painter.line_segment([Pos2::new(lr.left(), y), Pos2::new(lr.right(), y)], Stroke::new(1.0_f32, Color32::from_rgb(30, 30, 34)));
+                plot_painter.line_segment([Pos2::new(lr.left(), y), Pos2::new(lr.right(), y)], Stroke::new(1.0_f32, Color32::from_rgb(39, 37, 44)));
             }
-            label(ui, Pos2::new(screen_rect.left() + 38.0, y_of(lr, a)), Align2::RIGHT_CENTER, &trim_num(db as f64), 9.0, TEXT_DIM);
+            painter.text(Pos2::new(inner.left() - 9.0, y), Align2::RIGHT_CENTER, trim_num(db as f64), FontId::monospace(10.0), TEXT_DIM);
         }
-        painter.line_segment([Pos2::new(lr.left(), lr.center().y), Pos2::new(lr.right(), lr.center().y)], Stroke::new(1.0_f32, Color32::from_rgb(48, 48, 54)));
+        painter.text(Pos2::new(inner.left() - 9.0, lr.center().y), Align2::RIGHT_CENTER, "−∞", FontId::monospace(10.0), TEXT_DIM);
+        plot_painter.line_segment([Pos2::new(lr.left(), lr.center().y), Pos2::new(lr.right(), lr.center().y)], Stroke::new(1.0_f32, Color32::from_rgb(64, 59, 70)));
         if li > 0 {
             let y = lr.top() - 6.0;
-            painter.line_segment([Pos2::new(screen_rect.left() + 6.0, y), Pos2::new(screen_rect.right() - 6.0, y)], Stroke::new(1.0_f32, alpha(PINK, 0.25)));
+            painter.line_segment([Pos2::new(screen_rect.left() + 12.0, y), Pos2::new(screen_rect.right() - 12.0, y)], Stroke::new(1.0_f32, Color32::from_rgb(44, 42, 50)));
         }
 
-        // waveforms
-        let draw_cols = |cols_v: &[(f32, f32)], color: Color32, glow: bool| {
-            let mut mesh = Mesh::default();
-            let mut glow_mesh = Mesh::default();
-            for (c, (lo, hi)) in cols_v.iter().enumerate() {
-                let x0 = inner.left() + c as f32;
-                let ya = y_of(lr, *hi);
-                let yb = y_of(lr, *lo).max(ya + 1.0);
-                mesh.add_colored_rect(Rect::from_min_max(Pos2::new(x0, ya), Pos2::new(x0 + 1.0, yb)), color);
-                if glow {
-                    glow_mesh.add_colored_rect(Rect::from_min_max(Pos2::new(x0 - 1.0, ya - 1.5), Pos2::new(x0 + 2.0, yb + 1.5)), alpha(color, 0.18));
+        let plot = |f: &dyn Fn(usize) -> f32, color: Color32| {
+            let mut pts = Vec::with_capacity(cols * 3);
+            let f = |i| f(i);
+            let mut add = |i, sample: f32| pts.push(Pos2::new(idx_to_x(i as f64), y_of(lr, sample)));
+            if spp < 2.0 {
+                // Include a neighbor outside each edge so the clipped line starts cleanly.
+                let a = v0.floor() as usize;
+                let b = ((v0 + vlen).ceil() as usize + 1).min(n);
+                for i in a..b {
+                    let sample = f(i);
+                    add(i, if sample.is_finite() { sample } else { 0.0 });
+                }
+            } else {
+                for c in 0..cols {
+                    let (a, b) = col_range(c);
+                    column_trace(a, b, &f, &mut add);
                 }
             }
-            if glow {
-                painter.add(Shape::mesh(glow_mesh));
-            }
-            painter.add(Shape::mesh(mesh));
-        };
-        let draw_line = |f: &dyn Fn(usize) -> f32, color: Color32, width: f32| {
-            let a = v0.floor().max(0.0) as usize;
-            let b = ((v0 + vlen).ceil() as usize + 1).min(n);
-            let pts: Vec<Pos2> = (a..b).map(|i| Pos2::new(idx_to_x(i as f64), y_of(lr, f(i)))).collect();
             if pts.len() > 1 {
-                painter.add(Shape::line(pts.clone(), Stroke::new(width + 3.0, alpha(color, 0.18))));
-                painter.add(Shape::line(pts, Stroke::new(width, color)));
+                plot_painter.add(Shape::line(pts, Stroke::new(if spp < 2.0 { 1.35 } else { 1.0 }, color)));
+            } else if let Some(p) = pts.first() {
+                plot_painter.circle_filled(*p, 1.0, color);
             }
         };
-        let fine = spp < 1.5;
-        let plot = |f: &dyn Fn(usize) -> f32, color: Color32, glow: bool| {
-            if fine {
-                draw_line(f, color, 1.4);
-            } else {
-                draw_cols(&minmax(f), color, glow);
-            }
-        };
+        let a = (v0.ceil() as usize).min(n);
+        let b = ((v0 + vlen).ceil() as usize).min(n);
+        let peak = (a..b).fold(0.0f32, |m, i| m.max(val(&src[i], kind, false).abs()));
 
-        if settings.show_sidechain {
-            plot(&|i| val(&src[i], kind, true), alpha(CYAN, 0.75), false);
+        let side_peak = if settings.show_sidechain {
+            (a..b).fold(0.0f32, |m, i| m.max(val(&src[i], kind, true).abs()))
+        } else { 0.0 };
+        if side_peak > 1e-7 {
+            plot(&|i| val(&src[i], kind, true), alpha(CYAN, 0.78));
         }
-        let main_col = if comp_ok { alpha(PINK, 0.35) } else { PINK };
-        plot(&|i| val(&src[i], kind, false), main_col, !comp_ok);
-        if comp_ok {
-            plot(&|i| val(&src[i], kind, false) * gain_at(i), alpha(COMP_COLOR, 0.9), false);
+        let main_col = if comp_ok { alpha(PINK, 0.48) } else { PINK };
+        if peak > 1e-7 {
+            plot(&|i| val(&src[i], kind, false), main_col);
+        }
+        if comp_ok && (peak > 1e-7 || side_peak > 1e-7) {
+            if peak > 1e-7 {
+                plot(&|i| val(&src[i], kind, false) * gain_at(i), alpha(COMP_COLOR, 0.9));
+            }
             // Gain-reduction curve hanging from the top of the lane (0..24 dB).
             let gr_pts: Vec<Pos2> = (0..cols)
                 .map(|c| {
@@ -588,15 +571,14 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, params: &ScopeParams, d: &mut E
                     for i in a..b {
                         g = g.max(gr_at(i));
                     }
-                    Pos2::new(inner.left() + c as f32, lr.top() + (g / 24.0).min(1.0) * lr.height() * 0.45)
+                    Pos2::new(inner.left() + c as f32 * w / cols as f32, plot_rect.top() + 1.0 + (g / 24.0).min(1.0) * plot_rect.height() * 0.45)
                 })
                 .collect();
-            painter.add(Shape::line(gr_pts.clone(), Stroke::new(4.0_f32, alpha(AMBER, 0.15))));
-            painter.add(Shape::line(gr_pts, Stroke::new(1.5_f32, AMBER)));
+            if gr_pts.len() > 1 { plot_painter.add(Shape::line(gr_pts, Stroke::new(1.2_f32, AMBER))); }
             let ta = from_db(cs.threshold_db);
             for s in [1.0, -1.0] {
                 let y = y_of(lr, ta * s);
-                dashed(&painter, lr.left(), lr.right(), y, alpha(AMBER, 0.7));
+                dashed(&plot_painter, lr.left(), lr.right(), y, alpha(AMBER, 0.7));
             }
         }
 
@@ -606,46 +588,46 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, params: &ScopeParams, d: &mut E
             let active = d.drag_line == Some(k);
             for s in [1.0, -1.0] {
                 let y = y_of(lr, a * s);
-                painter.line_segment([Pos2::new(lr.left(), y), Pos2::new(lr.right(), y)], Stroke::new(5.0_f32, alpha(PINK, 0.25)));
-                painter.line_segment([Pos2::new(lr.left(), y), Pos2::new(lr.right(), y)], Stroke::new(if active { 2.0 } else { 1.3_f32 }, LEVEL_COLOR));
+                plot_painter.line_segment([Pos2::new(lr.left(), y), Pos2::new(lr.right(), y)], Stroke::new(if active { 2.0 } else { 1.3_f32 }, LEVEL_COLOR));
             }
             value_pill(ui, Pos2::new(lr.right() - 40.0, y_of(lr, a) - 10.0), &format!("{:.1} dB", db), LEVEL_COLOR);
         }
 
-        // lane title + peak readout
-        label(ui, Pos2::new(lr.left() + 8.0, lr.top() + 10.0), Align2::LEFT_CENTER, &spaced(kind.name()), 10.0, alpha(PINK, 0.9));
-        let a = v0.floor().max(0.0) as usize;
-        let b = ((v0 + vlen) as usize).min(n);
-        let peak = (a..b).fold(0.0f32, |m, i| m.max(val(&src[i], kind, false).abs()));
-        let mut ptxt = format!("PEAK {:.1} dB", to_db(peak));
-        if comp_ok {
+        let peak_text = |x: f32| if x > 1e-7 { format!("{:.1} dBFS", to_db(x)) } else { "−∞ dBFS".into() };
+        label(ui, Pos2::new(lr.left(), lr.top() + 8.0), Align2::LEFT_CENTER, kind.name(), 11.0, TEXT);
+        painter.text(Pos2::new(inner.left() - 9.0, lr.top() + 8.0), Align2::RIGHT_CENTER, "dBFS", FontId::monospace(9.0), TEXT_DIM);
+        let mut ptxt = format!("PEAK {}", peak_text(peak));
+        if comp_ok && peak > 1e-7 {
             let pc = (a..b).fold(0.0f32, |m, i| m.max((val(&src[i], kind, false) * gain_at(i)).abs()));
-            ptxt = format!("{ptxt}  →  {:.1} dB", to_db(pc));
+            ptxt.push_str(&format!("  /  PREVIEW {}", peak_text(pc)));
         }
-        if settings.show_sidechain && sc_peak > 1e-6 || frozen && settings.show_sidechain {
-            let ps = (a..b).fold(0.0f32, |m, i| m.max(val(&src[i], kind, true).abs()));
-            if ps > 1e-6 {
-                label(ui, Pos2::new(lr.right() - 8.0, lr.top() + 24.0), Align2::RIGHT_CENTER, &format!("SC {:.1} dB", to_db(ps)), 10.0, CYAN);
-            }
+        let readout = painter.text(Pos2::new(lr.right(), lr.top() + 8.0), Align2::RIGHT_CENTER, ptxt, FontId::monospace(11.0), TEXT);
+        if side_peak > 1e-7 {
+            painter.text(Pos2::new(readout.left() - 18.0, lr.top() + 8.0), Align2::RIGHT_CENTER,
+                format!("SC {}", peak_text(side_peak)), FontId::monospace(11.0), CYAN);
         }
-        label(ui, Pos2::new(lr.right() - 8.0, lr.top() + 10.0), Align2::RIGHT_CENTER, &ptxt, 10.0, TEXT);
     }
 
     // time / bar labels
-    let mut last_x = f32::MIN;
+    let mut last_right = f32::MIN;
     for (gx, is_bar, txt) in &grid {
         if have_beats && !is_bar && spp * 80.0 > (60.0 / d.shared.tempo.load(Ordering::Relaxed).max(1.0) * sr) as f64 {
             continue;
         }
-        if *gx - last_x < 44.0 {
+        let color = if *is_bar { PINK } else { TEXT_DIM };
+        let galley = painter.layout_no_wrap(txt.clone(), FontId::monospace(10.0), color);
+        let tw = galley.size().x;
+        let x = (*gx - tw / 2.0).clamp(inner.left(), (inner.right() - tw).max(inner.left()));
+        if x < last_right + 10.0 {
             continue;
         }
-        last_x = *gx;
-        label(ui, Pos2::new(*gx + 3.0, inner.bottom() + 8.0), Align2::LEFT_CENTER, txt, 9.0, if *is_bar { PINK } else { TEXT_DIM });
+        last_right = x + tw;
+        let y = inner.bottom() + 4.0;
+        painter.galley(Pos2::new(x, y), galley, color);
     }
 
     if n == 0 {
-        label(ui, screen_rect.center(), Align2::CENTER_CENTER, &spaced("PLAY SOMETHING"), 14.0, TEXT_DIM);
+        label(ui, screen_rect.center(), Align2::CENTER_CENTER, "PLAY AUDIO TO VIEW SIGNAL", 12.0, TEXT_DIM);
     }
 
     // ---------------------------------------------------------------- interaction
@@ -868,7 +850,7 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, params: &ScopeParams, d: &mut E
     };
 
     let rec_txt = match &d.rec {
-        RecState::Idle => "● REC".to_string(),
+        RecState::Idle => "REC".to_string(),
         RecState::Armed { .. } => "ARMED…".to_string(),
         RecState::Recording { len } => format!("REC {:.0}%", d.rec_buf.len() as f32 / *len as f32 * 100.0),
     };
@@ -918,8 +900,8 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, params: &ScopeParams, d: &mut E
     }
     let len_txt = if settings.rec_bars { BAR_OPTIONS[settings.rec_bars_idx.min(5)].1 } else { SEC_OPTIONS[settings.rec_secs_idx.min(5)].1 };
     let lr_ = place(&mut x, 78.0);
-    panel(ui, lr_, h / 2.0);
-    label(ui, lr_.center(), Align2::CENTER_CENTER, len_txt, 12.0, PINK);
+    panel(ui, lr_, 5.0);
+    label(ui, lr_.center(), Align2::CENTER_CENTER, len_txt, 12.0, TEXT);
     if pill(ui, place(&mut x, 28.0), "›", false).clicked() {
         if settings.rec_bars {
             settings.rec_bars_idx = (settings.rec_bars_idx + 1).min(5);
@@ -974,18 +956,16 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, params: &ScopeParams, d: &mut E
 
     // ---------------------------------------------------------------- advanced
     let tog_y = full.bottom() - 28.0 - adv_h - 14.0;
-    let tog = Rect::from_center_size(Pos2::new(full.center().x, tog_y), Vec2::new(200.0, 24.0));
-    let tr = ui.interact(tog, ui.id().with("adv"), Sense::click());
-    let arrow = if d.show_adv { "▴" } else { "▾" };
-    label(ui, tog.center(), Align2::CENTER_CENTER, &format!("{}  {}", spaced(if d.show_adv { "HIDE ADVANCED" } else { "SHOW ADVANCED" }), arrow), 11.0, if tr.hovered() { Color32::WHITE } else { TEXT });
-    if tr.clicked() {
+    let tog = Rect::from_center_size(Pos2::new(full.center().x, tog_y), Vec2::new(220.0, 24.0));
+    let caption = if d.show_adv { "COMPRESSOR PREVIEW   −" } else { "COMPRESSOR PREVIEW   +" };
+    if pill(ui, tog, caption, false).clicked() {
         d.show_adv = !d.show_adv;
     }
     if d.show_adv {
         let pr = Rect::from_min_max(Pos2::new(full.left() + 28.0, full.bottom() - 28.0 - adv_h + 6.0), Pos2::new(full.right() - 28.0, full.bottom() - 28.0));
         panel(ui, pr, 14.0);
-        label(ui, Pos2::new(pr.left() + 24.0, pr.top() + 22.0), Align2::LEFT_CENTER, &spaced("COMPRESSOR PREVIEW"), 12.0, PINK);
-        label(ui, Pos2::new(pr.left() + 24.0, pr.top() + 40.0), Align2::LEFT_CENTER, "visual only — audio is untouched", 9.5, TEXT_DIM);
+        label(ui, Pos2::new(pr.left() + 24.0, pr.top() + 22.0), Align2::LEFT_CENTER, "PREVIEW", 12.0, TEXT);
+        label(ui, Pos2::new(pr.left() + 24.0, pr.top() + 40.0), Align2::LEFT_CENTER, "Display only · no audio processing", 9.5, TEXT_DIM);
         let b1 = Rect::from_min_size(Pos2::new(pr.left() + 24.0, pr.top() + 62.0), Vec2::new(120.0, 28.0));
         if pill(ui, b1, if comp_on { "PREVIEW ON" } else { "PREVIEW OFF" }, comp_on).clicked() {
             setter.begin_set_parameter(&params.comp_on);
@@ -1006,7 +986,7 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, params: &ScopeParams, d: &mut E
             ("KNEE", &params.knee),
             ("MAKEUP", &params.makeup),
         ];
-        let x0 = pr.left() + 230.0;
+        let x0 = pr.left() + 263.0;
         let step = (pr.right() - 60.0 - x0) / 5.0;
         for (k, (name, p)) in knobs.iter().enumerate() {
             knob(ui, Pos2::new(x0 + k as f32 * step, pr.top() + 58.0), 25.0, name, p, setter);

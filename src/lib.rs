@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, RwLock};
 mod dsp;
 mod editor;
 mod style;
+mod trace;
 
 const RING_CAPACITY: usize = 1 << 19;
 
