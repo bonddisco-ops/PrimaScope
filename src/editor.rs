@@ -1,9 +1,10 @@
+use crate::analyzer::{Analyzer, Density};
 use crate::dsp::{beat_label, CompSettings, FreqAnalyzer};
 use crate::style::*;
 use crate::sub::{SubView, DELAY_S};
 use crate::view::{bar_seconds, freeze_window, history_capacity, History, BARS, MILLIS};
 use crate::trace::{column_range, column_trace};
-use crate::{ChannelMode, Frame, LevelLine, ScopeParams, Shared};
+use crate::{ChannelMode, Frame, LevelLine, ScopeParams, Shared, UiSettings, ViewMode};
 use nih_plug::prelude::*;
 use nih_plug_egui::{create_egui_editor, resizable_window::ResizableWindow};
 use nih_plug_egui::egui::{
@@ -91,8 +92,17 @@ struct CompCache {
     gr: Vec<f32>,
 }
 
+struct AnalyzerView {
+    dsp: Analyzer,
+    rate: f32,
+    density: Density,
+    bank: bool,
+    next: u64,
+}
+
 pub struct EditorData {
     consumer: rtrb::Consumer<Frame>,
+    analysis: Option<AnalyzerView>,
     shared: Arc<Shared>,
     live: History,
     live_total: u64,
@@ -115,6 +125,7 @@ impl EditorData {
     pub fn new(consumer: rtrb::Consumer<Frame>, shared: Arc<Shared>) -> Self {
         Self {
             consumer,
+            analysis: None,
             shared,
             live: History::default(),
             live_total: 0,
@@ -158,6 +169,32 @@ impl EditorData {
         }
         chunk.commit_all();
         self.live_total += n as u64;
+    }
+
+    fn update_analyzer(&mut self, bank: bool, density: Density) -> &Analyzer {
+        let rate = self.live_rate.max(1000.0);
+        let history = self.live.slice();
+        let first = self.live_total - history.len() as u64;
+        // Bound the initial catch-up: it can't block the editor while processing
+        // all 16 bars. Subsequent frames consume each new sample exactly once.
+        let warmup = (rate * 0.8) as u64;
+        let oldest = first.max(self.live_total.saturating_sub(warmup));
+        if self.analysis.as_ref().is_none_or(|a| (a.rate - rate).abs() > 0.5
+            || a.bank != bank || a.density != density || a.next < oldest || a.next > self.live_total)
+        {
+            let mut dsp = Analyzer::new(rate);
+            if bank { dsp.set_density(density); }
+            self.analysis = Some(AnalyzerView { dsp, rate, density, bank, next: oldest });
+        }
+        let analysis = self.analysis.as_mut().unwrap();
+        let start = (analysis.next - first) as usize;
+        let mut input = [[0.0_f32; 2]; 512];
+        for chunk in history[start..].chunks(input.len()) {
+            for (pair, f) in input.iter_mut().zip(chunk) { *pair = [f.l, f.r]; }
+            analysis.dsp.feed(&input[..chunk.len()], !bank, bank);
+        }
+        analysis.next = self.live_total;
+        &analysis.dsp
     }
 
     fn toggle_freeze(&mut self, visible_samples: usize, delay: usize, bars: Option<u32>, sr: f32, bpm: f32, bpb: f32) {
@@ -236,15 +273,36 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, params: &ScopeParams, d: &mut E
             logo.id(), r, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), PINK,
         );
     }
-    label(ui, Pos2::new(full.left() + 72.0, header_y), Align2::LEFT_CENTER, "PRIMASCOPE", 18.0, TEXT);
+    label(ui, Pos2::new(full.left() + 72.0, header_y), Align2::LEFT_CENTER, "ANALYSIS", 18.0, TEXT);
     ui.painter().line_segment(
-        [Pos2::new(full.left() + 214.0, header_y - 10.0), Pos2::new(full.left() + 214.0, header_y + 10.0)],
+        [Pos2::new(full.left() + 178.0, header_y - 10.0), Pos2::new(full.left() + 178.0, header_y + 10.0)],
         Stroke::new(1.0_f32, Color32::from_rgb(62, 60, 69)),
     );
-    label(ui, Pos2::new(full.left() + 228.0, header_y), Align2::LEFT_CENTER, "OSCILLOSCOPE", 10.0, TEXT_DIM);
-
     let mut settings = params.ui.read().unwrap().clone();
     let settings_before = settings.clone();
+    let mode_slot = Rect::from_min_size(Pos2::new(full.left() + 192.0, header_y - 13.0), Vec2::new(138.0, 26.0));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(mode_slot).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
+        ui.spacing_mut().interact_size.y = 25.0;
+        egui::ComboBox::from_id_salt("analysis-mode").width(124.0).selected_text(settings.view_mode.label())
+            .show_ui(ui, |ui| {
+                for mode in [ViewMode::Scope, ViewMode::Spectrum, ViewMode::Stereo] {
+                    ui.selectable_value(&mut settings.view_mode, mode, mode.label());
+                }
+            });
+    });
+    if settings.view_mode != ViewMode::Scope {
+        draw_analysis(ui, full, &mut settings, d);
+        if settings.view_mode != settings_before.view_mode
+            || settings.spectrum_bank != settings_before.spectrum_bank
+            || settings.spectrum_low != settings_before.spectrum_low
+            || settings.band_density != settings_before.band_density
+        {
+            *params.ui.write().unwrap() = settings;
+        }
+        return;
+    }
+    // Do not run a second analyzer while the oscilloscope is visible.
+    d.analysis = None;
 
     // Channel mode pills
     let modes = [
@@ -861,7 +919,8 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, params: &ScopeParams, d: &mut E
         }
     }
 
-    if settings.channel_mode != settings_before.channel_mode
+    if settings.view_mode != settings_before.view_mode
+        || settings.channel_mode != settings_before.channel_mode
         || settings.show_sidechain != settings_before.show_sidechain
         || settings.sub_control != settings_before.sub_control
         || settings.live_window_ms != settings_before.live_window_ms
@@ -873,6 +932,48 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, params: &ScopeParams, d: &mut E
             d.freq_cache = None;
         }
         *params.ui.write().unwrap() = settings;
+    }
+}
+
+fn draw_analysis(ui: &mut egui::Ui, full: Rect, settings: &mut UiSettings, data: &mut EditorData) {
+    let board = Rect::from_min_max(full.min + Vec2::new(28.0, 82.0), full.max - Vec2::new(28.0, 72.0));
+    let y = board.bottom() + 16.0;
+    if settings.view_mode == ViewMode::Spectrum {
+        let mut x = board.left();
+        let place = |x: &mut f32, width| {
+            let button = Rect::from_min_size(Pos2::new(*x, y), Vec2::new(width, 28.0));
+            *x += width + 8.0;
+            button
+        };
+        if pill(ui, place(&mut x, 70.0), "FFT", !settings.spectrum_bank).clicked() {
+            settings.spectrum_bank = false;
+        }
+        if pill(ui, place(&mut x, 112.0), "FILTER BANK", settings.spectrum_bank).clicked() {
+            settings.spectrum_bank = true;
+        }
+        if settings.spectrum_bank {
+            x += 8.0;
+            for (name, density) in [("1/3 OCT", Density::Third), ("1/6 OCT", Density::Sixth), ("1/12 OCT", Density::Twelfth)] {
+                if pill(ui, place(&mut x, 75.0), name, settings.band_density == density).clicked() {
+                    settings.band_density = density;
+                }
+            }
+        }
+        if pill(ui, place(&mut x, 65.0), "LOW", settings.spectrum_low).on_hover_text("Focus on 20–200 Hz").clicked() {
+            settings.spectrum_low = !settings.spectrum_low;
+        }
+
+        let a = data.update_analyzer(settings.spectrum_bank, settings.band_density);
+        let trace = if settings.spectrum_bank { crate::spectrum_view::Display::Bank(a.bands()) }
+            else { crate::spectrum_view::Display::Fft(a.fft()) };
+        crate::spectrum_view::draw(ui, board, trace, settings.spectrum_low);
+        label(ui, Pos2::new(board.right(), y + 14.0), Align2::RIGHT_CENTER, "DISPLAY ONLY", 11.0, TEXT_DIM);
+    } else {
+        // A consistent 1/6-octave contour, independent of the spectrum settings.
+        let a = data.update_analyzer(true, Density::Sixth);
+        crate::stereo_view::draw(ui, board, a.bands());
+        label(ui, Pos2::new(board.left(), y + 14.0), Align2::LEFT_CENTER, "WIDTH BY FREQUENCY  /  MAIN INPUT", 11.0, TEXT_DIM);
+        label(ui, Pos2::new(board.right(), y + 14.0), Align2::RIGHT_CENTER, "DISPLAY ONLY", 11.0, TEXT_DIM);
     }
 }
 
@@ -936,7 +1037,7 @@ mod interaction_tests {
         fn set_state(&self, _: PluginState) {}
     }
 
-    fn frame(ctx: &egui::Context, plug: &crate::PrimaScope, tick: &mut usize, events: Vec<Event>) {
+    fn frame(ctx: &egui::Context, plug: &crate::PrimaScope, tick: &mut usize, events: Vec<Event>) -> egui::FullOutput {
         *tick += 1;
         let input = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(WIDTH as f32, HEIGHT as f32))),
@@ -945,11 +1046,11 @@ mod interaction_tests {
             ..Default::default()
         };
         let mut editor = plug.editor_data.lock().unwrap();
-        let _ = ctx.run(input, |ctx| {
+        ctx.run(input, |ctx| {
             egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
                 draw(ui, &ParamSetter::new(&TestHost), &plug.params, &mut editor);
             });
-        });
+        })
     }
 
     fn click(ctx: &egui::Context, plug: &crate::PrimaScope, tick: &mut usize, pos: Pos2) {
@@ -1062,6 +1163,60 @@ mod interaction_tests {
         frame(&ctx, &plug, &mut tick, vec![right(end, true)]);
         frame(&ctx, &plug, &mut tick, vec![right(end, false)]);
         assert!(plug.editor_data.lock().unwrap().ruler.is_none());
+    }
+
+
+    fn text_center(output: &egui::FullOutput, target: &str) -> Option<Pos2> {
+        fn match_shape(shape: &Shape, target: &str) -> Option<Pos2> {
+            match shape {
+                Shape::Text(t) if t.galley.text() == target => Some(t.pos + t.galley.rect.center().to_vec2()),
+                Shape::Vec(children) => children.iter().find_map(|s| match_shape(s, target)),
+                _ => None,
+            }
+        }
+        output.shapes.iter().find_map(|s| match_shape(&s.shape, target))
+    }
+
+    #[test]
+    fn mode_menu_and_filter_controls_drive_the_real_editor() {
+        let mut plug = crate::PrimaScope::default();
+        for i in 0..36_000 {
+            let x = (std::f32::consts::TAU * 50.0 * i as f32 / 48_000.0).sin() * 0.5;
+            plug.producer.push(Frame { l: x, r: -x, beat: f64::NAN, ..Frame::default() }).unwrap();
+        }
+        let ctx = egui::Context::default();
+        let mut tick = 0;
+        let initial = frame(&ctx, &plug, &mut tick, vec![]);
+        let selector = text_center(&initial, "SCOPE").expect("SCOPE selector");
+        click(&ctx, &plug, &mut tick, selector);
+        let popup = frame(&ctx, &plug, &mut tick, vec![]);
+        let spectrum = text_center(&popup, "SPECTRUM").expect("SPECTRUM in menu");
+        click(&ctx, &plug, &mut tick, spectrum);
+        assert!(plug.params.ui.read().unwrap().view_mode == ViewMode::Spectrum);
+        let fft_frame = frame(&ctx, &plug, &mut tick, vec![]);
+        assert!(text_center(&fft_frame, "FFT SPECTRUM").is_some());
+        let filter_bank = text_center(&fft_frame, "FILTER BANK").expect("FILTER BANK control");
+        click(&ctx, &plug, &mut tick, filter_bank);
+        let bank_frame = frame(&ctx, &plug, &mut tick, vec![]);
+        assert!(plug.params.ui.read().unwrap().spectrum_bank);
+        let precise = text_center(&bank_frame, "1/12 OCT").expect("density button");
+        click(&ctx, &plug, &mut tick, precise);
+        assert_eq!(plug.params.ui.read().unwrap().band_density, Density::Twelfth);
+        let low = text_center(&bank_frame, "LOW").expect("LOW focus button");
+        click(&ctx, &plug, &mut tick, low);
+        assert!(plug.params.ui.read().unwrap().spectrum_low);
+
+        let bank_frame = frame(&ctx, &plug, &mut tick, vec![]);
+        click(&ctx, &plug, &mut tick, text_center(&bank_frame, "SPECTRUM").unwrap());
+        let popup = frame(&ctx, &plug, &mut tick, vec![]);
+        click(&ctx, &plug, &mut tick, text_center(&popup, "STEREO").unwrap());
+        assert!(plug.params.ui.read().unwrap().view_mode == ViewMode::Stereo);
+        let stereo_frame = frame(&ctx, &plug, &mut tick, vec![]);
+        assert!(text_center(&stereo_frame, "STEREO WIDTH").is_some());
+        let d = plug.editor_data.lock().unwrap();
+        let bass = d.analysis.as_ref().unwrap().dsp.bands().iter()
+            .min_by(|a,b| (a.hz-50.).abs().total_cmp(&(b.hz-50.).abs())).unwrap();
+        assert!(bass.left > 0.065 && bass.cross < -0.065);
     }
 
 }

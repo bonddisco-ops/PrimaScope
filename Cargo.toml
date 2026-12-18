@@ -3,7 +3,7 @@ name = "primascope"
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
-description = "Oscilloscope with sidechain, capture, compressor preview, ruler and level lines"
+description = "Oscilloscope, FFT and filter-bank spectrum, and stereo width analyzer"
 
 [workspace]
 members = ["xtask"]

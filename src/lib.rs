@@ -4,7 +4,10 @@ use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
+mod analyzer;
 mod dsp;
+mod spectrum_view;
+mod stereo_view;
 mod editor;
 mod style;
 mod trace;
@@ -41,8 +44,30 @@ pub enum ChannelMode {
     Side,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ViewMode {
+    #[default]
+    Scope,
+    Spectrum,
+    Stereo,
+}
+
+impl ViewMode {
+    pub fn label(self) -> &'static str {
+        match self { Self::Scope => "SCOPE", Self::Spectrum => "SPECTRUM", Self::Stereo => "STEREO" }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct UiSettings {
+    #[serde(default)]
+    pub view_mode: ViewMode,
+    #[serde(default)]
+    pub spectrum_bank: bool,
+    #[serde(default)]
+    pub spectrum_low: bool,
+    #[serde(default)]
+    pub band_density: analyzer::Density,
     pub channel_mode: ChannelMode,
     pub show_sidechain: bool,
     #[serde(default)]
@@ -56,6 +81,10 @@ pub struct UiSettings {
 impl Default for UiSettings {
     fn default() -> Self {
         Self {
+            view_mode: ViewMode::Scope,
+            spectrum_bank: false,
+            spectrum_low: false,
+            band_density: analyzer::Density::default(),
             channel_mode: ChannelMode::LR,
             show_sidechain: true,
             sub_control: false,
@@ -192,7 +221,7 @@ impl Default for PrimaScope {
 }
 
 impl Plugin for PrimaScope {
-    const NAME: &'static str = "PrimaScope";
+    const NAME: &'static str = "ANALYSIS";
     const VENDOR: &'static str = "PrimaScope";
     const URL: &'static str = "https://github.com/bonddisco-ops/PrimaScope";
     const EMAIL: &'static str = "";
@@ -311,7 +340,7 @@ impl Plugin for PrimaScope {
 impl ClapPlugin for PrimaScope {
     const CLAP_ID: &'static str = "com.primascope.primascope";
     const CLAP_DESCRIPTION: Option<&'static str> =
-        Some("Oscilloscope with sidechain, capture, compressor preview, ruler and level lines");
+        Some("Oscilloscope, spectrum analyzer, filter bank and stereo image analyzer");
     const CLAP_MANUAL_URL: Option<&'static str> = Some(Self::URL);
     const CLAP_SUPPORT_URL: Option<&'static str> = None;
     const CLAP_FEATURES: &'static [ClapFeature] =
