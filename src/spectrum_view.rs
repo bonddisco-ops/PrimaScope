@@ -1,162 +1,165 @@
 use crate::analyzer::FftPoint;
+use crate::plot_render::*;
 use crate::spectrum_capture::Snapshot;
-use crate::style::*;
-use nih_plug_egui::egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, Ui, Vec2};
+use crate::style::{alpha, info_box, label, TEXT, TEXT_DIM};
+use nih_plug_egui::egui::{Align2, Color32, FontId, Mesh, Pos2, Rect, Sense, Shape, Stroke, Ui, Vec2};
 
 const MIN_DB: f32 = -100.0;
 const MAX_DB: f32 = 6.0;
-const FULL_TICKS: [f32; 10] = [20., 50., 100., 200., 500., 1000., 2000., 5000., 10000., 20000.];
-const LOW_TICKS: [f32; 7] = [20., 30., 40., 60., 80., 100., 200.];
+const FULL_TICKS: [f32; 10] = [20.,50.,100.,200.,500.,1000.,2000.,5000.,10000.,20000.];
+const LOW_TICKS: [f32; 7] = [20.,30.,40.,60.,80.,100.,200.];
 
 fn frequency(hz: f32) -> String {
-    if hz >= 1000.0 {
-        format!("{:.1} kHz", hz / 1000.0)
-    } else if hz < 100.0 {
-        format!("{hz:.1} Hz")
-    } else {
-        format!("{hz:.0} Hz")
-    }
+    if hz>=1000. {format!("{:.2} kHz",hz/1000.)} else {format!("{hz:.1} Hz")}
 }
 
-/// Reduce at the display pixel density without hiding peaks that share a pixel.
-fn fft_trace(fft: &[FftPoint], x: impl Fn(f32) -> f32, y: impl Fn(f32) -> f32, lo: f32, hi: f32) -> Vec<Pos2> {
-    let mut points: Vec<Pos2> = Vec::new();
-    for p in fft.iter().filter(|p| p.hz >= lo && p.hz <= hi && p.db.is_finite()) {
-        let pos = Pos2::new(x(p.hz), y(p.db));
-        if let Some(last) = points.last_mut().filter(|last| last.x.floor() == pos.x.floor()) {
-            if pos.y < last.y { *last = pos; }
-        } else {
-            points.push(pos);
-        }
+/// Keep an actual measured bin per occupied column, never a smoothed sample.
+/// The highest visible peak survives and receives the same hover marker.
+fn fft_columns(fft: &[FftPoint], x: impl Fn(f32)->f32, lo:f32, hi:f32)->Vec<FftPoint> {
+    let mut points:Vec<FftPoint>=Vec::new();
+    for &p in fft.iter().filter(|p|p.hz>=lo&&p.hz<=hi&&p.db.is_finite()) {
+        if let Some(last)=points.last_mut().filter(|last| x(last.hz).floor()==x(p.hz).floor()) {
+            if p.db>last.db {*last=p;}
+        } else {points.push(p);}
     }
     points
 }
 
-pub fn draw(ui: &mut Ui, board: Rect, trace: &[FftPoint], bank: bool, low: bool, snapshot: Option<&Snapshot>) {
-    screen(ui, board);
-    let plot = Rect::from_min_max(board.min + Vec2::new(56.0, 42.0), board.max - Vec2::new(26.0, 34.0));
-    let p = ui.painter();
-    let ink = p.with_clip_rect(plot);
-    let lo = 20.0_f32;
-    let hi = if low { 200.0 } else { 20_000.0 };
-    let log_span = (hi / lo).ln();
-    let x = |hz: f32| plot.left() + plot.width() * (hz / lo).ln() / log_span;
-    let y = |db: f32| plot.bottom() - plot.height() * ((db - MIN_DB) / (MAX_DB - MIN_DB)).clamp(0.0, 1.0);
+fn level_section(x:f32, top:f32, bottom:f32, color:Color32)->[(Pos2,Color32);4] {
+    [(0.,0.125),(0.17,0.073),(0.58,0.023),(1.,0.)].map(|(s,a)|
+        (Pos2::new(x,top+(bottom-top)*s),alpha(color,a)))
+}
+
+fn reference_section(x:f32, top:f32, bottom:f32)->[(Pos2,Color32);5] {
+    let (top,bottom)=(top.min(bottom),top.max(bottom));
+    [(0.,0.11),(0.24,0.14),(0.54,0.09),(0.82,0.047),(1.,0.018)].map(|(s,a)|
+        (Pos2::new(x,top+(bottom-top)*s),alpha(REFERENCE,a)))
+}
+
+pub fn draw(ui:&mut Ui, board:Rect, trace:&[FftPoint], bank:bool, low:bool, snapshot:Option<&Snapshot>) {
+    surface(ui,board);
+    let plot=Rect::from_min_max(board.min+Vec2::new(61.,46.),board.max-Vec2::new(38.,40.));
+    let p=ui.painter();
+    let ink=p.with_clip_rect(plot);
+    let lo=20.0_f32;
+    let hi=if low {200.0}else{20_000.0};
+    let log_span=(hi/lo).ln();
+    let x=|hz:f32|plot.left()+plot.width()*(hz/lo).ln()/log_span;
+    let y=|db:f32|plot.bottom()-plot.height()*((db-MIN_DB)/(MAX_DB-MIN_DB)).clamp(0.,1.);
     let title=if bank {"FILTER BANK SPECTRUM"}else{"FFT SPECTRUM"};
-    label(ui, Pos2::new(plot.left(), board.top() + 21.0), Align2::LEFT_CENTER, title, 12.0, TEXT);
-    label(ui, Pos2::new(plot.right(), board.top() + 21.0), Align2::RIGHT_CENTER,
-        if low { "LOW FOCUS  /  20–200 Hz" } else { "MAIN INPUT  /  20 Hz–20 kHz" }, 11.0, TEXT_DIM);
-    p.rect_filled(plot, 0.0, Color32::from_rgb(17, 17, 21));
-    let grid = Color32::from_rgb(38, 36, 43);
-    for db in [-100.0_f32, -80., -60., -40., -20., 0.] {
-        let yy = y(db);
-        p.line_segment([Pos2::new(plot.left(), yy), Pos2::new(plot.right(), yy)], Stroke::new(1.0_f32, grid));
-        p.text(Pos2::new(plot.left() - 9.0, yy), Align2::RIGHT_CENTER, format!("{db:.0}"), FontId::monospace(10.0), TEXT_DIM);
+    label(ui,Pos2::new(plot.left(),board.top()+21.),Align2::LEFT_CENTER,title,12.,TEXT);
+    label(ui,Pos2::new(plot.right(),board.top()+21.),Align2::RIGHT_CENTER,
+        if low {"LOW FOCUS  /  20–200 Hz"}else{"MAIN INPUT  /  20 Hz–20 kHz"},11.,TEXT_DIM);
+
+    // Secondary grid rules stay behind the data; zero is one restrained landmark.
+    for db in [-100.0_f32,-80.,-60.,-40.,-20.,0.] {
+        let yy=y(db);
+        p.line_segment([Pos2::new(plot.left(),yy),Pos2::new(plot.right(),yy)],
+            Stroke::new(1.0_f32,if db==0. {GRID_MAJOR}else{GRID_REST}));
+        p.text(Pos2::new(plot.left()-10.,yy),Align2::RIGHT_CENTER,format!("{db:.0}"),
+            FontId::monospace(11.),MARK);
     }
-    p.text(Pos2::new(plot.left() - 9.0, plot.top() - 10.0), Align2::RIGHT_CENTER, if bank { "RMS" } else { "dBFS" }, FontId::monospace(9.0), TEXT_DIM);
-    let ticks: &[f32] = if low { &LOW_TICKS } else { &FULL_TICKS };
+    p.text(Pos2::new(plot.left()-10.,plot.top()-12.),Align2::RIGHT_CENTER,
+        if bank {"RMS"}else{"dBFS"},FontId::monospace(10.),MARK);
+    let ticks:&[f32]=if low {&LOW_TICKS}else{&FULL_TICKS};
     for &hz in ticks {
-        let xx = x(hz);
-        p.line_segment([Pos2::new(xx, plot.top()), Pos2::new(xx, plot.bottom())], Stroke::new(1.0_f32, grid));
-        let text = if hz >= 1000.0 { format!("{}k", (hz / 1000.0) as u32) } else { format!("{}", hz as u32) };
-        p.text(Pos2::new(xx, plot.bottom() + 14.0), Align2::CENTER_CENTER, text, FontId::monospace(10.0), TEXT_DIM);
-    }
-    let bar_half = |i:usize,hz:f32| {
         let xx=x(hz);
-        trace.get(i+1).map(|b| x(b.hz)-xx)
-            .or_else(|| i.checked_sub(1).map(|j|xx-x(trace[j].hz))).unwrap_or(4.).mul_add(0.42,0.).max(0.75)
-    };
-    if bank {
-        for (i,b) in trace.iter().enumerate() {
-            if b.hz<lo || b.hz>hi {continue;}
-            let xx=x(b.hz); let yy=y(b.db);
-            if yy>=plot.bottom() {continue;}
-            let half=bar_half(i,b.hz);
-            let r=Rect::from_min_max(Pos2::new(xx-half,yy),Pos2::new(xx+half,plot.bottom()));
-            ink.rect_filled(r,0.,alpha(PINK,0.19));
-            ink.line_segment([r.left_top(),r.right_top()],Stroke::new(3.0_f32,alpha(PINK,0.085)));
-            ink.line_segment([r.left_top(),r.right_top()],Stroke::new(1.05_f32,PINK));
-        }
-    } else {
-        let points=fft_trace(trace,x,y,lo,hi);
-        let mut mesh=nih_plug_egui::egui::Mesh::default();
-        let backdrop=alpha(PINK,0.085);
-        for pair in points.windows(2) {
-            let (a,b)=(pair[0],pair[1]);
-            let i=mesh.vertices.len() as u32;
-            for v in [a,b,Pos2::new(b.x,plot.bottom()),Pos2::new(a.x,plot.bottom())] {mesh.colored_vertex(v,backdrop);}
-            mesh.add_triangle(i,i+1,i+2);
-            mesh.add_triangle(i,i+2,i+3);
-        }
-        if !mesh.vertices.is_empty() {ink.add(Shape::mesh(mesh));}
-        if points.len()>=2 {
-            ink.add(Shape::line(points.clone(),Stroke::new(4.4_f32,alpha(PINK,0.075))));
-            ink.add(Shape::line(points,Stroke::new(1.35_f32,PINK)));
-        }
+        p.line_segment([Pos2::new(xx,plot.top()),Pos2::new(xx,plot.bottom())],
+            Stroke::new(1.0_f32,if hz==100.||hz==1000.||hz==10000. {GRID_MAJOR}else{GRID_REST}));
+        let text=if hz>=1000. {format!("{}k",(hz/1000.) as u32)}else{format!("{}",hz as u32)};
+        p.text(Pos2::new(xx,plot.bottom()+15.),Align2::CENTER_CENTER,text,FontId::monospace(11.),MARK);
     }
-    // A captured reference uses the same axis as the live analyzer. Its
-    // cyan corridor is the inner 80% of measured levels, not a fill to zero.
+
+    // Captured material is a quieter, cooler layer beneath the live signal.
     if let Some(shot)=snapshot {
-        let cyan=Color32::from_rgb(139,194,234);
+        let mut ribbon=Mesh::default();
         if bank {
-            for (i,p) in shot.points.iter().enumerate() {
-                if p.hz<lo || p.hz>hi || p.peak<=MIN_DB {continue;}
-                let xx=x(p.hz);
-                let width=shot.points.get(i+1).map(|b|x(b.hz)-xx)
+            for (i,b) in shot.points.iter().enumerate() {
+                if b.hz<lo||b.hz>hi||b.peak<=MIN_DB {continue;}
+                let xx=x(b.hz);
+                let step=shot.points.get(i+1).map(|z|x(z.hz)-xx)
                     .or_else(||i.checked_sub(1).map(|j|xx-x(shot.points[j].hz))).unwrap_or(4.);
-                let half=(width*0.36).max(0.7);
-                ink.rect_filled(Rect::from_min_max(Pos2::new(xx-half,y(p.p90)),Pos2::new(xx+half,y(p.p10))),
-                    0.,alpha(cyan,0.29));
-                ink.line_segment([Pos2::new(xx-half,y(p.peak)),Pos2::new(xx+half,y(p.peak))],
-                    Stroke::new(0.9_f32,alpha(cyan,0.88)));
+                let half=(step*0.34).max(0.7);
+                gradient_strip(&mut ribbon,&reference_section(xx-half,y(b.p90),y(b.p10)),
+                    &reference_section(xx+half,y(b.p90),y(b.p10)));
+                ink.line_segment([Pos2::new(xx-half,y(b.peak)),Pos2::new(xx+half,y(b.peak))],
+                    Stroke::new(1.0_f32,alpha(REFERENCE,0.68)));
             }
         } else {
-            let mut mesh=nih_plug_egui::egui::Mesh::default();
-            let mut peaks=Vec::new();
-            for pair in shot.points.windows(2) {
-                let (a,b)=(&pair[0],&pair[1]);
-                if b.hz<lo || a.hz>hi || a.peak.max(b.peak)<=MIN_DB {continue;}
-                let (xa,xb)=(x(a.hz),x(b.hz));
-                let i=mesh.vertices.len() as u32;
-                for pos in [Pos2::new(xa,y(a.p90)),Pos2::new(xb,y(b.p90)),
-                            Pos2::new(xb,y(b.p10)),Pos2::new(xa,y(a.p10))] {
-                    mesh.colored_vertex(pos,alpha(cyan,0.23));
-                }
-                mesh.add_triangle(i,i+1,i+2); mesh.add_triangle(i,i+2,i+3);
-                peaks.push([Pos2::new(xa,y(a.peak)),Pos2::new(xb,y(b.peak))]);
+            // Same measured frequencies in all three curves; interpolation adds
+            // antialiasable geometry, not peaks or extra analysis information.
+            let valid=shot.points.iter().filter(|q|q.hz>0.&&q.hz.is_finite()&&q.peak.is_finite());
+            let valid:Vec<_>=valid.collect();
+            let curve=|level:fn(&crate::spectrum_capture::CapturePoint)->f32| {
+                smooth_points(&valid.iter().map(|q|Pos2::new(x(q.hz),y(level(q)))).collect::<Vec<_>>(),2.4)
+            };
+            let top=curve(|q|q.p90);
+            let bottom=curve(|q|q.p10);
+            for (a,b) in top.windows(2).zip(bottom.windows(2)) {
+                if a[1].x<plot.left()||a[0].x>plot.right() {continue;}
+                gradient_strip(&mut ribbon,&reference_section(a[0].x,a[0].y,b[0].y),
+                    &reference_section(a[1].x,a[1].y,b[1].y));
             }
-            if !mesh.indices.is_empty() {ink.add(Shape::mesh(mesh));}
-            for line in peaks {ink.line_segment(line,Stroke::new(1.1_f32,alpha(cyan,0.85)));}
+            if !ribbon.indices.is_empty() {ink.add(Shape::mesh(std::mem::take(&mut ribbon)));}
+            let peaks:Vec<_>=curve(|q|q.peak).into_iter().map(|p|(p,REFERENCE,0.68)).collect();
+            soft_trace(&ink,&peaks,2.3);
         }
+        if !ribbon.indices.is_empty() {ink.add(Shape::mesh(ribbon));}
         label(ui,Pos2::new(plot.center().x,board.top()+21.),Align2::CENTER_CENTER,
-            "CAPTURE  /  SHADE: 10–90%   LINE: PEAK",10.,cyan);
+            "CAPTURE  /  SHADE: 10–90%   LINE: PEAK",10.,REFERENCE);
     }
-    let resp = ui.interact(plot, ui.id().with("spectrum-hover"), Sense::hover());
-    if let Some(pointer) = resp.hover_pos() {
-        let hz = lo * (log_span * ((pointer.x - plot.left()) / plot.width())).exp();
-        let chosen=trace.iter().filter(|p| p.hz>=lo && p.hz<=hi)
+
+    let visible=if bank {Vec::new()} else {fft_columns(trace,x,lo,hi)};
+    if bank {
+        let mut body=Mesh::default();
+        for (i,b) in trace.iter().enumerate() {
+            if b.hz<lo||b.hz>hi {continue;}
+            let xx=x(b.hz);let yy=y(b.db);
+            if yy>=plot.bottom() {continue;}
+            let step=trace.get(i+1).map(|z|x(z.hz)-xx)
+                .or_else(||i.checked_sub(1).map(|j|xx-x(trace[j].hz))).unwrap_or(4.);
+            let half=(step*0.40).max(0.7);
+            gradient_strip(&mut body,&level_section(xx-half,yy,plot.bottom(),ROSE),
+                &level_section(xx+half,yy,plot.bottom(),ROSE));
+            ink.line_segment([Pos2::new(xx-half,yy),Pos2::new(xx+half,yy)],Stroke::new(1.1_f32,alpha(ROSE,0.88)));
+        }
+        if !body.indices.is_empty() {ink.add(Shape::mesh(body));}
+    } else {
+        let points=smooth_points(&visible.iter().map(|q|Pos2::new(x(q.hz),y(q.db))).collect::<Vec<_>>(),2.4);
+        let mut body=Mesh::default();
+        for pair in points.windows(2) {
+            gradient_strip(&mut body,&level_section(pair[0].x,pair[0].y,plot.bottom(),ROSE),
+                &level_section(pair[1].x,pair[1].y,plot.bottom(),ROSE));
+        }
+        if !body.indices.is_empty() {ink.add(Shape::mesh(body));}
+        let line:Vec<_>=points.into_iter().map(|p|(p,ROSE,0.94)).collect();
+        soft_trace(&ink,&line,3.3);
+    }
+
+    if let Some(pointer)=ui.interact(plot,ui.id().with("spectrum-hover"),Sense::hover()).hover_pos() {
+        let hz=lo*(log_span*((pointer.x-plot.left())/plot.width())).exp();
+        let bins=if bank {trace}else{visible.as_slice()};
+        let chosen=bins.iter().filter(|p|p.hz>=lo&&p.hz<=hi)
             .min_by(|a,b|(a.hz/hz).ln().abs().total_cmp(&(b.hz/hz).ln().abs()));
         let captured=snapshot.and_then(|s|s.points.iter().filter(|p|p.hz>=lo&&p.hz<=hi)
             .min_by(|a,b|(a.hz/hz).ln().abs().total_cmp(&(b.hz/hz).ln().abs())));
-        if chosen.is_some() || captured.is_some() {
-            let xx=x(hz);
-            ink.line_segment([Pos2::new(xx,plot.top()),Pos2::new(xx,plot.bottom())],
-                Stroke::new(1.0_f32,alpha(TEXT,0.32)));
-            let label_hz=chosen.map(|p|p.hz).or_else(||captured.map(|p|p.hz)).unwrap_or(hz);
-            let mut lines=vec![(frequency(label_hz),TEXT)];
+        if let Some(f)=chosen.map(|p|p.hz).or_else(||captured.map(|p|p.hz)) {
+            let xx=x(f);
+            ink.line_segment([Pos2::new(xx,plot.top()),Pos2::new(xx,plot.bottom())],Stroke::new(1.0_f32,alpha(TEXT,0.38)));
+            let mut lines=vec![(frequency(f),TEXT)];
             if let Some(p)=chosen.filter(|p|p.db>MIN_DB) {
-                ink.circle_filled(Pos2::new(x(p.hz),y(p.db)),2.5,PINK);
-                lines.push((format!("LIVE       {:.1} dBFS",p.db),PINK));
+                ink.circle_filled(Pos2::new(x(p.hz),y(p.db)),2.65,ROSE);
+                lines.push((format!("LIVE       {:.1} dBFS",p.db),ROSE));
             }
             if let Some(p)=captured {
-                let cyan=Color32::from_rgb(139,194,234);
-                lines.push((format!("CAP PEAK   {:.1} dBFS",p.peak),cyan));
-                lines.push((format!("CAP 10–90  {:.1} … {:.1}",p.p10,p.p90),cyan));
+                if (p.hz/f-1.).abs()>0.005 {lines.push((format!("CAPTURE    {}",frequency(p.hz)),REFERENCE));}
+                if p.peak>MIN_DB {ink.circle_stroke(Pos2::new(x(p.hz),y(p.peak)),2.6,Stroke::new(1.1_f32,REFERENCE));}
+                lines.push((format!("CAP PEAK   {:.1} dBFS",p.peak),REFERENCE));
+                lines.push((format!("CAP 10–90  {:.1} … {:.1}",p.p10,p.p90),REFERENCE));
                 lines.push((format!("SPAN       {:.1} dB",p.p90-p.p10),TEXT_DIM));
             }
             info_box(ui,pointer,board,&lines);
         }
-
     }
 }
 
@@ -164,9 +167,10 @@ pub fn draw(ui: &mut Ui, board: Rect, trace: &[FftPoint], bank: bool, low: bool,
 mod tests {
     use super::*;
     #[test]
-    fn pixel_reduction_keeps_the_highest_peak() {
-        let points = [FftPoint{hz:100.1, db:-36.},FftPoint{hz:100.3, db:-6.},FftPoint{hz:100.8, db:-20.}];
-        let p = fft_trace(&points, |x| x, |db| -db, 20., 200.);
-        assert_eq!(p, [Pos2::new(100.3,6.)]);
+    fn pixel_reduction_keeps_the_exact_peak_for_the_hover_dot() {
+        let points=[FftPoint{hz:100.1,db:-36.},FftPoint{hz:100.3,db:-6.},FftPoint{hz:100.8,db:-20.}];
+        let p=fft_columns(&points,|x|x,20.,200.);
+        assert_eq!(p.len(),1);
+        assert_eq!((p[0].hz,p[0].db),(100.3,-6.));
     }
 }

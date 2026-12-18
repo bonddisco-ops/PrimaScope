@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, RwLock};
 mod analyzer;
 mod dsp;
 mod spectrum_view;
+mod plot_render;
 mod spectrum_capture;
 mod stereo_view;
 mod editor;
