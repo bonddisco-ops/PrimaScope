@@ -1,5 +1,6 @@
 use crate::dsp::{beat_label, CompSettings, FreqAnalyzer};
 use crate::style::*;
+use crate::sub::SubView;
 use crate::trace::{column_range, column_trace};
 use crate::{ChannelMode, Frame, ScopeParams, Shared};
 use nih_plug::prelude::*;
@@ -107,6 +108,9 @@ pub struct EditorData {
     consumer: rtrb::Consumer<Frame>,
     shared: Arc<Shared>,
     live: VecDeque<Frame>,
+    live_total: u64,
+    live_rate: f32,
+    sub: SubView,
     rec: RecState,
     rec_buf: Vec<Frame>,
     capture: Option<Capture>,
@@ -134,6 +138,9 @@ impl EditorData {
             consumer,
             shared,
             live: VecDeque::new(),
+            live_total: 0,
+            live_rate: 0.0,
+            sub: SubView::default(),
             rec: RecState::Idle,
             rec_buf: Vec::new(),
             capture: None,
@@ -163,6 +170,12 @@ impl EditorData {
     fn pull(&mut self) {
         let sr = self.shared.sample_rate.load(Ordering::Relaxed).max(1.0);
         let bpb = self.shared.beats_per_bar.load(Ordering::Relaxed).max(0.25) as f64;
+        if (self.live_rate - sr).abs() > 0.5 {
+            self.live.clear();
+            self.live_total = 0;
+            self.live_rate = sr;
+            self.sub.clear_live();
+        }
         let cap = (sr * LIVE_SECS) as usize;
         let n = self.consumer.slots();
         if n == 0 {
@@ -207,6 +220,7 @@ impl EditorData {
             }
         }
         chunk.commit_all();
+        self.live_total += n as u64;
         while self.live.len() > cap {
             self.live.pop_front();
         }
@@ -223,6 +237,7 @@ impl EditorData {
         let frames = std::mem::take(&mut self.rec_buf);
         self.view_start = 0.0;
         self.view_len = frames.len() as f64;
+        self.sub.clear_frozen();
         self.capture = Some(Capture {
             frames,
             sr: self.shared.sample_rate.load(Ordering::Relaxed),
@@ -329,6 +344,19 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, params: &ScopeParams, d: &mut E
         }
         x -= w + 8.0;
     }
+    let sub_rect = Rect::from_min_size(Pos2::new(x - 128.0, header_y - 13.0), Vec2::new(128.0, 26.0));
+    let sub_button = pill(ui, sub_rect, "SUB CONTROL", settings.sub_control)
+        .on_hover_text("Linear-phase 100 Hz low-pass · display only");
+    if sub_button.clicked() {
+        settings.sub_control = !settings.sub_control;
+        d.ruler = None;
+        d.comp.key = None;
+        d.freq_cache = None;
+    }
+    if settings.sub_control {
+        label(ui, Pos2::new(sub_rect.center().x, sub_rect.bottom() + 10.0), Align2::CENTER_CENTER,
+            "100 Hz  /  LINEAR PHASE", 9.0, TEXT_DIM);
+    }
     let sc_peak = d.shared.sc_peak.load(Ordering::Relaxed);
     if settings.show_sidechain {
         let txt = if sc_peak > 1e-6 { "SIGNAL" } else { "NO SIGNAL" };
@@ -349,9 +377,17 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, params: &ScopeParams, d: &mut E
     if d.frozen && d.capture.is_none() {
         d.frozen = false;
     }
-    let (src, sr, frozen): (&[Frame], f32, bool) = match (&d.capture, d.frozen) {
-        (Some(c), true) => (&c.frames[..], c.sr.max(1.0), true),
-        _ => (&d.live.make_contiguous()[..], sr_live, false),
+    let (src, sr, frozen, display_delay): (&[Frame], f32, bool, usize) = match (&d.capture, d.frozen) {
+        (Some(c), true) => {
+            let sr = c.sr.max(1.0);
+            let src = if settings.sub_control { d.sub.frozen(&c.frames, sr) } else { &c.frames };
+            (src, sr, true, 0)
+        }
+        _ => {
+            let raw = d.live.make_contiguous();
+            let (src, delay) = if settings.sub_control { d.sub.live(raw, d.live_total, sr_live) } else { (&raw[..], 0) };
+            (src, sr_live, false, delay)
+        }
     };
     let n = src.len();
     let (v0, vlen) = if frozen {
@@ -362,7 +398,7 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, params: &ScopeParams, d: &mut E
         let win = (settings.live_window_ms as f64 * 0.001 * sr as f64).min(n as f64);
         (n as f64 - win, win)
     };
-    let base = if frozen { 0.0 } else { n as f64 };
+    let base = if frozen { 0.0 } else { (n + display_delay) as f64 };
 
     let inner = screen_rect.shrink2(Vec2::new(54.0, 12.0));
     let inner = Rect::from_min_max(Pos2::new(screen_rect.left() + 54.0, inner.top()), Pos2::new(screen_rect.right() - 20.0, inner.bottom() - 26.0));
@@ -474,7 +510,7 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, params: &ScopeParams, d: &mut E
         let total_ms = if n > 0 { vlen / sr as f64 * 1000.0 } else { settings.live_window_ms as f64 };
         let steps = [0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0];
         let step = *steps.iter().find(|s| (**s / total_ms) * w as f64 >= 80.0).unwrap_or(&5000.0);
-        let t0 = if n > 0 { (v0 - base) / sr as f64 * 1000.0 } else { -total_ms };
+        let t0 = if n > 0 { (v0 - base) / sr as f64 * 1000.0 } else { -total_ms - display_delay as f64 / sr as f64 * 1000.0 };
         let t1 = t0 + total_ms;
         let mut t = (t0 / step).ceil() * step;
         while t <= t1 {
@@ -934,11 +970,14 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, params: &ScopeParams, d: &mut E
         params.level_lines.write().unwrap().clear();
         d.ruler = None;
     }
-    let live_txt = if frozen {
+    let mut live_txt = if frozen {
         format!("{} / {}", fmt_ms(vlen / sr as f64 * 1000.0), fmt_ms(n as f64 / sr as f64 * 1000.0))
     } else {
         format!("WINDOW {} ms", fmt_ms(settings.live_window_ms as f64))
     };
+    if display_delay > 0 {
+        live_txt.push_str(&format!("  ·  {} ms DISPLAY DELAY", fmt_ms(display_delay as f64 / sr as f64 * 1000.0)));
+    }
     label(ui, Pos2::new(screen_rect.right(), row_y + h / 2.0), Align2::RIGHT_CENTER, &live_txt, 11.0, TEXT_DIM);
     let _ = LIVE_WINDOWS;
 
@@ -999,6 +1038,7 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, params: &ScopeParams, d: &mut E
 
     if settings.channel_mode != settings_before.channel_mode
         || settings.show_sidechain != settings_before.show_sidechain
+        || settings.sub_control != settings_before.sub_control
         || settings.live_window_ms != settings_before.live_window_ms
         || settings.vzoom != settings_before.vzoom
         || settings.rec_bars != settings_before.rec_bars

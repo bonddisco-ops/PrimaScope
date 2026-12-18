@@ -8,6 +8,7 @@ mod dsp;
 mod editor;
 mod style;
 mod trace;
+mod sub;
 
 const RING_CAPACITY: usize = 1 << 19;
 
@@ -43,6 +44,8 @@ pub enum ChannelMode {
 pub struct UiSettings {
     pub channel_mode: ChannelMode,
     pub show_sidechain: bool,
+    #[serde(default)]
+    pub sub_control: bool,
     pub live_window_ms: f32,
     pub vzoom: f32,
     pub rec_bars: bool,
@@ -57,6 +60,7 @@ impl Default for UiSettings {
         Self {
             channel_mode: ChannelMode::LR,
             show_sidechain: true,
+            sub_control: false,
             live_window_ms: 1000.0,
             vzoom: 1.0,
             rec_bars: true,
